@@ -11805,7 +11805,8 @@ Send a message to start working!""")
             return True
         # Friendly aliases -> the model id passed to `claude --model`.
         model_aliases = {
-            "fable": "claude-fable-5", "fable5": "claude-fable-5", "claude-fable-5": "claude-fable-5",
+            "fable": "claude-fable-5-2", "claude-fable-5-2": "claude-fable-5-2",
+            "fable5": "claude-fable-5", "claude-fable-5": "claude-fable-5",
             "opus": "opus", "sonnet": "sonnet", "haiku": "haiku",
         }
         # Codex aliases -> the model id passed to `codex exec -m`.
