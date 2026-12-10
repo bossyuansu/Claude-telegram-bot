@@ -264,8 +264,10 @@ fun MessageBubble(
             }
         }
 
-        // Timestamp + copied indicator + send failed
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.widthIn(max = 320.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             if (message.sendFailed) {
                 Text(
                     text = "Failed",
@@ -304,6 +306,15 @@ fun MessageBubble(
                     fontSize = 10.sp,
                     color = ConnectedGreen,
                     modifier = Modifier.padding(start = 4.dp)
+                )
+            }
+            if (message.session.isNotBlank()) {
+                Text(
+                    text = message.session,
+                    fontSize = 11.sp,
+                    color = AccentOrangeLight,
+                    modifier = Modifier.weight(1f, fill = false)
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
                 )
             }
         }
