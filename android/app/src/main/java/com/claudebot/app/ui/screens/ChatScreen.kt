@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -46,6 +47,7 @@ import com.claudebot.app.ui.theme.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -122,16 +124,10 @@ fun ChatScreen(viewModel: ChatViewModel) {
         }
     }
 
-    // Scroll to bottom on first load
+    // Open at the end of the latest message, even if its body is taller than the screen.
     LaunchedEffect(Unit) {
-        snapshotFlow { messages.size }
-            .distinctUntilChanged()
-            .collectLatest { size ->
-                if (size > 0) {
-                    listState.scrollToItem(size - 1)
-                    return@collectLatest
-                }
-            }
+        val size = snapshotFlow { messages.size }.first { it > 0 }
+        listState.scrollToMessageEnd(size - 1 + if (viewModel.isLoadingMore.value) 1 else 0)
     }
 
     val scrollTrigger by viewModel.scrollTrigger
@@ -139,8 +135,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
         if (scrollTrigger == 0) return@LaunchedEffect
         if (messages.isEmpty()) return@LaunchedEffect
         if (stickToBottom) {
-            listState.scrollToItem(messages.size - 1)
-            listState.scrollBy(Float.MAX_VALUE)
+            listState.scrollToMessageEnd(messages.lastIndex + if (viewModel.isLoadingMore.value) 1 else 0)
         } else {
             newMessageCount++
         }
@@ -870,6 +865,12 @@ fun ChatScreen(viewModel: ChatViewModel) {
 }
 
 // ==================== Queue Management Dialog ====================
+
+private suspend fun LazyListState.scrollToMessageEnd(index: Int) {
+    scrollToItem(index)
+    val message = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index } ?: return
+    scrollBy(message.size.toFloat())
+}
 
 @Composable
 private fun QueueDialog(
