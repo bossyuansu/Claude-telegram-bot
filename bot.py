@@ -174,9 +174,9 @@ _INCOMPLETE_TAIL_CHARS = 700
 
 # Current Codex defaults; environment variables and per-session selections take precedence.
 # Keep Astra quota-aware, including the older Astra when selected explicitly.
-CODEX_MODEL = os.environ.get("CODEX_MODEL", "gpt-6.2-astra")
+CODEX_MODEL = os.environ.get("CODEX_MODEL", "gpt-6.3-astra")
 CODEX_FALLBACK_MODEL = os.environ.get("CODEX_FALLBACK_MODEL", "gpt-6.2-sol")
-CODEX_PREMIUM_MODELS = {"gpt-6.2-astra", "gpt-6-astra"}
+CODEX_PREMIUM_MODELS = {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"}
 # How many recent rollouts to search for a rate_limits snapshot. Short/failed/probe runs produce
 # rollouts with none, and stopping at the first file made the quota reading — and therefore the
 # fallback — disappear. A handful is plenty; they are scanned newest-first and the first hit wins.
@@ -11297,7 +11297,7 @@ Example: `/schedule daily 09:00 | Run tests and fix failures`""")
 • `/cancel` - Cancel current session's task
 • `/claude [task]` - Run Claude task (session persists per project)
 • `/model [fable|opus|sonnet|haiku|default]` - Set/show the model `/claude` uses for this session
-• `/model codex [astra|sol|astra-6|sol-6.1|sol-6|sol-5.6|gpt-5.5|default]` - Set/show the Codex model (also used by justdoit/deepreview/goal reviewers)
+• `/model codex [astra|sol|astra-6.2|astra-6|sol-6.1|sol-6|sol-5.6|gpt-5.5|default]` - Set/show the Codex model (also used by justdoit/deepreview/goal reviewers)
 • `/codex [task]` - Run Codex task (session persists per project)
 • `/gemini [task]` - Run Gemini task (session persists per project)
   Uses configured Gemini model (default `gemini-3.1-pro-preview`), auto-resumes previous session
@@ -11811,7 +11811,8 @@ Send a message to start working!""")
         }
         # Codex aliases -> the model id passed to `codex exec -m`.
         codex_aliases = {
-            "astra": "gpt-6.2-astra", "gpt-6.2-astra": "gpt-6.2-astra", "gpt6": "gpt-6.2-astra",
+            "astra": "gpt-6.3-astra", "gpt-6.3-astra": "gpt-6.3-astra", "gpt6": "gpt-6.3-astra",
+            "astra-6.2": "gpt-6.2-astra", "gpt-6.2-astra": "gpt-6.2-astra",
             "sol": "gpt-6.2-sol", "gpt-6.2-sol": "gpt-6.2-sol",
             "astra-6": "gpt-6-astra", "gpt-6-astra": "gpt-6-astra",
             "sol-6.1": "gpt-6.1-sol", "gpt-6.1-sol": "gpt-6.1-sol",
@@ -11831,7 +11832,7 @@ Send a message to start working!""")
                 send_message(chat_id,
                     f"*Codex model for* `{session.get('name', '')}`*:* `{current_codex}`\n"
                     + (usage + "\n" if usage else "") + "\n"
-                    "Set with `/model codex <astra|sol|astra-6|sol-6.1|sol-6|sol-5.6|gpt-5.5>` or `/model codex default` to clear.")
+                    "Set with `/model codex <astra|sol|astra-6.2|astra-6|sol-6.1|sol-6|sol-5.6|gpt-5.5>` or `/model codex default` to clear.")
                 return True
             if carg in ("default", "clear", "reset", "off", "none"):
                 session.pop("codex_model_override", None)
@@ -11841,8 +11842,8 @@ Send a message to start working!""")
                 return True
             if carg not in codex_aliases:
                 send_message(chat_id,
-                    f"Unknown Codex model `{carg}`. Choose: `astra` (gpt-6.2-astra), "
-                    "`sol` (gpt-6.2-sol), `astra-6` (gpt-6-astra), "
+                    f"Unknown Codex model `{carg}`. Choose: `astra` (gpt-6.3-astra), "
+                    "`sol` (gpt-6.2-sol), `astra-6.2` (gpt-6.2-astra), `astra-6` (gpt-6-astra), "
                     "`sol-6.1` (gpt-6.1-sol), `sol-6` (gpt-6-sol), "
                     "`sol-5.6` (gpt-5.6-sol), `gpt-5.5`, or `default`.")
                 return True
@@ -11864,7 +11865,7 @@ Send a message to start working!""")
                 f"• Codex: `{current_codex}`\n"
                 + (usage + "\n" if usage else "") + "\n"
                 "Set Claude: `/model <fable|opus|sonnet|haiku>`\n"
-                "Set Codex: `/model codex <astra|sol|astra-6|sol-6.1|sol-6|sol-5.6|gpt-5.5>`\n"
+                "Set Codex: `/model codex <astra|sol|astra-6.2|astra-6|sol-6.1|sol-6|sol-5.6|gpt-5.5>`\n"
                 "Clear either with `default` (e.g. `/model default`, `/model codex default`).")
             return True
         if arg in ("default", "clear", "reset", "off", "none"):
