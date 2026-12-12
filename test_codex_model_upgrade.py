@@ -29,8 +29,9 @@ class TestCodexModelUpgrade(unittest.TestCase):
 
     def test_latest_and_legacy_choices_reach_the_runtime_selector(self):
         choices = {
-            "astra": "gpt-6.2-astra", "gpt6": "gpt-6.2-astra",
-            "gpt-6.2-astra": "gpt-6.2-astra", "sol": "gpt-6.2-sol",
+            "astra": "gpt-6.3-astra", "gpt6": "gpt-6.3-astra",
+            "gpt-6.3-astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol",
+            "astra-6.2": "gpt-6.2-astra", "gpt-6.2-astra": "gpt-6.2-astra",
             "gpt-6.2-sol": "gpt-6.2-sol", "astra-6": "gpt-6-astra",
             "gpt-6-astra": "gpt-6-astra", "sol-6.1": "gpt-6.1-sol",
             "gpt-6.1-sol": "gpt-6.1-sol", "sol-6": "gpt-6-sol",
@@ -51,7 +52,7 @@ class TestCodexModelUpgrade(unittest.TestCase):
         self.select("sol-6.1")
         self.select("default")
         self.assertNotIn("codex_model_override", self.session)
-        self.assertEqual(bot._codex_model(), "gpt-6.2-astra")
+        self.assertEqual(bot._codex_model(), "gpt-6.3-astra")
 
     def test_invalid_selection_preserves_the_previous_choice(self):
         self.select("sol")
@@ -60,11 +61,11 @@ class TestCodexModelUpgrade(unittest.TestCase):
         self.assertEqual(bot._codex_model(), "gpt-6.2-sol")
         bot.save_sessions.assert_not_called()
         message = bot.send_message.call_args.args[1]
-        self.assertIn("gpt-6.2-astra", message)
+        self.assertIn("gpt-6.3-astra", message)
         self.assertIn("gpt-6.2-sol", message)
 
-    def test_both_astra_versions_use_the_new_sol_fallback(self):
-        for astra in ("astra", "astra-6"):
+    def test_astra_versions_use_the_sol_fallback(self):
+        for astra in ("astra", "astra-6.2", "astra-6"):
             for usage in (
                 {"primary": {"used_percent": bot.CODEX_USAGE_FALLBACK_PERCENT}},
                 {"rate_limit_reached_type": "primary"},
