@@ -40,6 +40,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.platform.LocalContext
 import com.claudebot.app.ChatViewModel
+import com.claudebot.app.MonitorController
 import com.claudebot.app.network.ConnectionState
 import com.claudebot.app.ui.components.InputBar
 import com.claudebot.app.ui.components.MessageBubble
@@ -817,6 +818,7 @@ fun ChatScreen(viewModel: ChatViewModel) {
                 MissionControlContent(
                     activeTasks = viewModel.activeTasks,
                     scheduledTasks = viewModel.scheduledTasks,
+                    monitors = viewModel.monitors,
                     goals = viewModel.goals,
                     onCancel = { viewModel.cancelTask(it) },
                     onPause = { viewModel.pauseTask(it) },
@@ -1078,9 +1080,10 @@ private fun formatElapsed(seconds: Long): String {
 }
 
 @Composable
-private fun MissionControlContent(
+internal fun MissionControlContent(
     activeTasks: Map<String, ChatViewModel.ActiveTask>,
     scheduledTasks: List<ChatViewModel.ScheduledTask>,
+    monitors: MonitorController,
     goals: List<ChatViewModel.GoalSummary>,
     onCancel: (String) -> Unit,
     onPause: (String) -> Unit,
@@ -1097,6 +1100,7 @@ private fun MissionControlContent(
     onDeleteGoal: (String) -> Unit,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    RefreshMonitors(monitors, selectedTab == 1)
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             "Mission Control",
@@ -1138,8 +1142,9 @@ private fun MissionControlContent(
             edgePadding = 0.dp,
         ) {
             TabBadge("Active", activeTasks.size, 0)
-            TabBadge("Goals", activeGoals.size, 1)
-            TabBadge("Scheduled", scheduledTasks.size, 2)
+            TabBadge("Monitors", monitors.state.items.size, 1)
+            TabBadge("Goals", activeGoals.size, 2)
+            TabBadge("Scheduled", scheduledTasks.size, 3)
         }
 
         when (selectedTab) {
@@ -1170,7 +1175,8 @@ private fun MissionControlContent(
                     }
                 }
             }
-            1 -> {
+            1 -> MonitorTab(monitors.state, monitors::refresh, monitors::change)
+            2 -> {
                 GoalsTab(
                     goals = goals,
                     onPause = onPauseGoal,
@@ -1179,7 +1185,7 @@ private fun MissionControlContent(
                     onDelete = onDeleteGoal,
                 )
             }
-            2 -> {
+            3 -> {
                 ScheduledTasksTab(
                     tasks = scheduledTasks,
                     onToggle = onToggleSchedule,

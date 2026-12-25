@@ -16,7 +16,9 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Query, Request
 from pydantic import BaseModel, ConfigDict, field_validator
-from typing import Optional
+from typing import Literal, Optional
+
+import mission_monitors
 
 app = FastAPI(title="Claude Bot API", docs_url="/docs")
 
@@ -1104,6 +1106,44 @@ def resume_task(req: TaskActionRequest, _=Depends(verify_auth)):
         raise HTTPException(status_code=404, detail="No paused task found for this session")
 
     return {"status": "resumed", "session": req.session, "mode": resumed_mode}
+
+
+# --- Registered monitor controls ---
+
+class MonitorAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["pause", "resume"]
+
+
+def _monitor_chat(chat_id, request):
+    if not API_SECRET and not mission_monitors.allowed_peer(request.client.host if request.client else None):
+        raise HTTPException(status_code=403, detail="Monitor access not configured for this device")
+    chat_id = chat_id or _default_chat_id
+    if not chat_id or not _is_allowed(chat_id):
+        raise HTTPException(status_code=403, detail="Chat ID not allowed")
+    return chat_id
+
+
+@app.get("/api/monitors/{chat_id}")
+def get_monitors(chat_id: int, request: Request, _=Depends(verify_auth)):
+    try:
+        return mission_monitors.list_monitors(_monitor_chat(chat_id, request))
+    except mission_monitors.Unavailable:
+        raise HTTPException(status_code=503, detail="Monitor registry unavailable")
+
+
+@app.post("/api/monitors/{chat_id}/{monitor_id}")
+def control_monitor(chat_id: int, monitor_id: str, req: MonitorAction, request: Request,
+                    _=Depends(verify_auth)):
+    try:
+        monitor = mission_monitors.set_paused(_monitor_chat(chat_id, request), monitor_id, req.action == "pause")
+    except mission_monitors.Busy:
+        raise HTTPException(status_code=409, detail="This monitor has work in progress. Try again later.")
+    except mission_monitors.Unavailable:
+        raise HTTPException(status_code=503, detail="Could not verify monitor state. Refresh and try again.")
+    if monitor is None:
+        raise HTTPException(status_code=404, detail="Monitor not found")
+    return monitor
 
 
 # --- Scheduled tasks endpoints ---
