@@ -136,3 +136,18 @@ to validate the live `/goal` workflow against a disposable project.
 ## License
 
 MIT
+
+### Local question history
+
+Local producers can opt into decision history by passing a stable `history_scope` to
+`session_choices.send`. Read it with `session_choices.history(data_dir, scope, chat_id, sid, cwd)`.
+Telegram and the mobile app share the same single-use question. One to nine options are supported.
+A selection records the zero-based choice. Dismissal applies to the question. Choosing Other
+starts a short typing window. Only submission or explicit cancellation records a decision.
+Typed answers are excluded from this history.
+
+The local `data/session-choices/choices.db` retains opted-in questions, their options and
+decisions across restarts and conversation resets. Undecided offers expire after seven days.
+Decided records persist until removed locally. A selection can still be queued. Codex reports
+`turn_completed`, `failed` or `cancelled` separately. A successful turn alone cannot confirm
+that a requested change was delivered. Other runners can leave the outcome unset.

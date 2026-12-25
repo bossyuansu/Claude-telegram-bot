@@ -16,7 +16,11 @@ import json
 import threading
 import uuid
 import ctypes
-import session_choices
+if "session_choices" in globals():  # The loader re-executes bot on hot reload.
+    import importlib
+    importlib.reload(session_choices)
+else:
+    import session_choices
 import shlex
 from collections import deque
 from pathlib import Path
@@ -7210,6 +7214,7 @@ def run_codex_task(chat_id, task, cwd, session=None):
         # since b33885d, but this function — the path a plain message to a Codex session takes —
         # never did, so a server-side refusal arrived as a blank message with no reason at all.
         stream_error = ""
+        choice_outcome = "failed"
         # A "start" with no matching "done" leaves the stream open forever: the server keeps
         # replaying its snapshot on every reconnect, and the app keeps the id in
         # streamingMessageIds and re-appends the message on every refresh. The error paths below
@@ -7580,6 +7585,10 @@ def run_codex_task(chat_id, task, cwd, session=None):
                     send_message(chat_id, chunk)
                     time.sleep(0.2)
 
+            if cancelled:
+                choice_outcome = "cancelled"
+            elif not stream_error and process.returncode == 0 and accumulated_text.strip():
+                choice_outcome = "turn_completed"
         except FileNotFoundError:
             _ws_suppress.active = False
             if message_id:
@@ -7608,6 +7617,7 @@ def run_codex_task(chat_id, task, cwd, session=None):
                     pass
                 _ws_stream_open = False
             _ws_suppress.active = False
+            session_choices.finish(sys.modules[__name__], task, choice_outcome)
             _finalize_sched_result(accumulated_text)
             _ws_session_override.name = None
             mark_session_done(session_id)
@@ -13600,7 +13610,7 @@ def _dispatch_session_input(chat_id, text, session):
             send_message(chat_id, f"⚠️ _Low memory ({avail_mb:.0f} MB free, {n_active} active sessions). "
                         f"Please wait for a session to finish or use /cancel._")
             print(f"[MEMORY] Refused new session: {avail_mb:.0f} MB available, {n_active} active", flush=True)
-            return
+            return False
 
         # Mark as active immediately under the lock to prevent races
         active_processes[session_id] = None  # placeholder until real process starts
