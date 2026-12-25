@@ -16,6 +16,7 @@ import json
 import threading
 import uuid
 import ctypes
+import session_choices
 import shlex
 from collections import deque
 from pathlib import Path
@@ -1008,6 +1009,10 @@ _tg_poll_failures = 0
 def get_updates(offset=0):
     """Poll for new messages and callback queries with timeout backoff."""
     global _tg_poll_failures
+    try:
+        session_choices.broadcast_pending(sys.modules[__name__])
+    except Exception as exc:
+        print("Session question sync failed:", type(exc).__name__, flush=True)
     try:
         resp = requests.get(
             f"{API_URL}/getUpdates",
@@ -4740,7 +4745,7 @@ def answer_callback_query(callback_query_id, text=None):
         print(f"Error answering callback: {e}")
 
 
-def edit_message_reply_markup(chat_id, message_id, reply_markup=None):
+def edit_message_reply_markup(chat_id, message_id, reply_markup=None, session_name=None):
     """Remove inline keyboard after selection."""
     try:
         requests.post(f"{API_URL}/editMessageReplyMarkup",
@@ -4748,6 +4753,11 @@ def edit_message_reply_markup(chat_id, message_id, reply_markup=None):
                            "reply_markup": reply_markup}, timeout=10)
     except Exception:
         pass
+    if session_name is not None:
+        _ws_broadcast(chat_id, "reply_markup", {
+            "message_id": message_id, "reply_markup": reply_markup or {"inline_keyboard": []},
+            "session": session_name,
+        })
 
 
 def create_inline_keyboard(options):
@@ -11558,7 +11568,8 @@ Send a message to start working!""")
         if not session:
             send_message(chat_id, "No active session. Use `/new <project>` first.")
             return True
-        # Clear the Claude session ID to start fresh
+        # Invalidate old notification buttons even though the saved session ID stays the same.
+        session["conversation_generation"] = session.get("conversation_generation", 0) + 1
         update_claude_session_id(chat_id, session, None)
         send_message(chat_id, f"🔄 *Session Reset*\n\nCleared conversation history for `{session['name']}`.\nNext message will start a fresh conversation.")
         return True
@@ -12684,6 +12695,9 @@ def handle_callback_query(callback_query):
     chat_key = str(chat_id)
 
     answer_callback_query(query_id)
+    if data.startswith(session_choices.PREFIX):
+        session_choices.answer(sys.modules[__name__], callback_query)
+        return
     edit_message_reply_markup(chat_id, message_id, None)  # Remove buttons
 
 
@@ -13522,6 +13536,9 @@ def handle_message(chat_id, text, session=None):
                 run_claude_in_thread(chat_id, answer_text, session)
         return
 
+    if session_choices.take_text(sys.modules[__name__], chat_id, session, text):
+        return
+
     # Expand shortcut messages into detailed prompts
     SHORTCUT_PROMPTS = {
         "ship it": (
@@ -13545,6 +13562,11 @@ def handle_message(chat_id, text, session=None):
         ),
     }
     text = SHORTCUT_PROMPTS.get(text.strip().lower(), text)
+    _dispatch_session_input(chat_id, text, session)
+
+
+def _dispatch_session_input(chat_id, text, session):
+    """Queue or start a regular turn without reinterpreting its source."""
 
     # Get active session (unless already provided)
     if session is None:

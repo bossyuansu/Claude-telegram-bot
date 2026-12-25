@@ -101,6 +101,33 @@ Use `/model codex astra` or `/model codex sol` to select the latest model for a 
 Older models remain selectable as `astra-6.2`, `astra-6`, `sol-6.1`, `sol-6`, and `sol-5.6`.
 `CODEX_MODEL` and `CODEX_FALLBACK_MODEL` can override the defaults.
 
+## Action buttons for local notifications
+
+A trusted local job can send a private question even when no CLI turn is running. Tapping a numbered button starts a turn in the saved session or queues it behind the current turn. Switching to another chat does not change the destination.
+
+Run the producer as the bot user with the same environment and data directory. Set `TARGET_CHAT_ID` to an explicitly allowed private chat and `TARGET_SESSION_ID` to its saved session ID from `data/sessions.json`. This example is for a separate Python process with the bot directory on its import path.
+
+```python
+import os
+import bot
+import session_choices
+
+bot.load_sessions()
+chat = int(os.environ["TARGET_CHAT_ID"])
+sid = os.environ["TARGET_SESSION_ID"]
+session = bot.get_session_by_id(chat, sid)
+if not session or session.get("id") != sid:
+    raise ValueError("Choose a saved session in this chat")
+
+actions = ["Draft release notes.", "Summarize changes since the last release."]
+lines = [f"{i}. {action}" for i, action in enumerate(actions, start=1)]
+session_choices.send(bot, chat, session, "\n".join(["The build passed. What next?", *lines]), actions)
+```
+
+Provide two to nine actions and show their full text in the message. Keep the actions under your control. A selection sends the chosen instruction and notification context to the session's normal CLI. **Other** lets you type an instruction in that session within five minutes. Type `cancel` to drop the custom response. **Dismiss** closes the question without starting work.
+
+Telegram and the connected app share a single answer. Unanswered buttons expire after seven days. Resetting the session, changing its working directory or removing it invalidates old buttons. Pending messages and options are stored locally in `data/session-choices/choices.db`. Answered records are removed on selection and expired records are cleared on the next send. Keep the data directory private.
+
 ## Goal Mode Manual Tests
 
 After automated tests pass, use [GOAL_MODE_MANUAL_TESTS.md](GOAL_MODE_MANUAL_TESTS.md)
