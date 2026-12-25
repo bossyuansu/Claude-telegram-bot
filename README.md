@@ -151,3 +151,39 @@ decisions across restarts and conversation resets. Undecided offers expire after
 Decided records persist until removed locally. A selection can still be queued. Codex reports
 `turn_completed`, `failed` or `cancelled` separately. A successful turn alone cannot confirm
 that a requested change was delivered. Other runners can leave the outcome unset.
+
+### Mission Control monitors
+
+Open the lightning button in the Android app and choose **Monitors**. The tab lists registered
+systemd user timers and PM2 processes, including paused ones. It refreshes while visible and
+shows times in the device's time zone. The server reads live state and verifies each change.
+The app marks unconfirmed status and offers **Refresh** if a request fails.
+
+Create a private `data/monitors.json` on the bot host. For example, this configuration connects
+one timer and one single-instance PM2 process to chat 12345.
+
+```json
+{
+  "clients": ["192.0.2.10"],
+  "monitors": [
+    {"id": "team-watch", "name": "Team updates", "kind": "timer", "schedule": "Every 15 minutes", "chat_id": 12345},
+    {"id": "build-monitor", "name": "Build checks", "kind": "pm2", "schedule": "Every minute", "chat_id": 12345}
+  ]
+}
+```
+
+- Use the actual allowed chat ID. The app uses the bot's default chat. The existing API token
+  check applies. When no token is set, list the exact trusted client addresses in `clients`.
+  Keep the API on a private network. The phone cannot register targets or supply commands.
+- Use unique IDs beginning with a letter, followed by letters, digits, underscores or hyphens.
+  The schedule describes the existing job. Editing the description does not reschedule it.
+- A timer ID identifies matching `.timer` and `.service` units for the bot's Linux user.
+  Pause disables and stops the timer while an ongoing check finishes. Resume enables and
+  starts the timer. A persistent timer can catch up immediately. A successful check indicates
+  a successful service exit.
+- A PM2 ID is the unique process name under the same user. The app shows process uptime.
+  Pause requests confirmation before stopping the process. The server checks for child work
+  on Linux and declines a pause if it sees work beyond a sleep interval. This check is best
+  effort. Work inside the process can still be interrupted. Resume restarts the registered
+  process. These operations leave the PM2 startup snapshot untouched, so restoring a saved
+  process list can undo a pause.

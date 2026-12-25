@@ -1144,6 +1144,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    val monitors = MonitorController(viewModelScope, httpClient) {
+        Request.Builder().url("http://${settings.host}:${settings.port}/api/monitors/0").apply {
+            if (settings.token.isNotBlank()) header("Authorization", "Bearer ${settings.token}")
+        }
+    }
+
     // --- Scheduled tasks ---
 
     fun fetchScheduledTasks() {
