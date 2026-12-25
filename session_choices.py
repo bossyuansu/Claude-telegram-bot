@@ -22,7 +22,58 @@ def _store(bot):
             token TEXT PRIMARY KEY, chat INTEGER, mid INTEGER, sid TEXT, cwd TEXT,
             generation INTEGER, expires REAL, body TEXT, options TEXT, published INTEGER DEFAULT 0
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS choice_history (
+            token TEXT PRIMARY KEY, scope TEXT NOT NULL, chat INTEGER, sid TEXT, cwd TEXT,
+            offered REAL, body TEXT, options TEXT, decision TEXT, picked INTEGER,
+            decided REAL, outcome TEXT, finished REAL
+        )""")
         yield db
+
+
+def history(data_dir, scope, chat_id, sid, cwd):
+    """Read only this producer's decisions. Never export callback tokens or typed answers."""
+    path = data_dir / "session-choices" / "choices.db"
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='choice_history'").fetchone():
+            return []
+        rows = db.execute("""SELECT offered,body,options,decision,picked,decided,outcome,finished
+            FROM choice_history WHERE scope=? AND chat=? AND sid=? AND cwd=?
+            AND (decision IN ('selected','custom','dismissed') OR offered>?)
+            ORDER BY offered DESC, rowid DESC""",
+            (scope, chat_id, sid, cwd, time.time() - LIFETIME))
+        return [dict(row, options=json.loads(row["options"])) for row in rows]
+
+
+def _decide(db, token, decision, picked=None):
+    return db.execute("""UPDATE choice_history SET decision=?,picked=?,decided=?
+        WHERE token=? AND (decision IS NULL OR decision='typing')""",
+        (decision, picked, time.time(), token)).rowcount
+
+
+class _ChoiceTask(str):
+    """Carry the receipt through the in-memory queue without adding it to the prompt."""
+
+
+def finish(bot, task, outcome):
+    """Record the runner outcome once. A completed turn does not prove external effects."""
+    token = getattr(task, "choice_token", None)
+    if not token:
+        return
+    _record_outcome(bot, token, outcome)
+
+
+def _record_outcome(bot, token, outcome):
+    try:
+        with _store(bot) as db:
+            db.execute("""UPDATE choice_history SET outcome=?, finished=?
+                WHERE token=? AND outcome IS NULL AND decision IN ('selected','custom')""",
+                (outcome, time.time(), token))
+    except (OSError, sqlite3.Error) as exc:
+        # Never block session cleanup or drain the queue twice on a storage error.
+        print(f"[choices] Could not save outcome ({type(exc).__name__})", flush=True)
 
 
 def _label(text):
@@ -38,17 +89,21 @@ def keyboard(token, options):
     return {"inline_keyboard": rows}
 
 
-def send(bot, chat_id, session, text, options):
+def send(bot, chat_id, session, text, options, *, history_scope=None):
     """Called by the local producer. Bind the buttons to the actual private message."""
     if (str(chat_id) not in bot.ALLOWED_CHAT_IDS or int(chat_id) <= 0
             or not session.get("id") or not session.get("cwd")
-            or not 1 <= len(text) <= 3900 or not 2 <= len(options) <= 9
+            or not 1 <= len(text) <= 3900 or not 1 <= len(options) <= 9
+            or (history_scope is not None and (not isinstance(history_scope, str) or not history_scope.strip()))
             or any(not isinstance(o, str) or not o.strip() or o not in text for o in options)):
         raise ValueError("Invalid session question")
     token = secrets.token_hex(16)
     # Make sure the local store is ready before showing any buttons.
     with _store(bot) as db:
-        db.execute("DELETE FROM choices WHERE expires <= ?", (time.time(),))
+        now = time.time()
+        db.execute("DELETE FROM choices WHERE expires <= ?", (now,))
+        db.execute("""DELETE FROM choice_history WHERE offered<=?
+            AND (decision IS NULL OR decision='typing')""", (now - LIFETIME,))
     response = bot.requests.post(f"{bot.API_URL}/sendMessage", json={
         "chat_id": chat_id, "text": text, "reply_markup": keyboard(token, options),
         "link_preview_options": {"is_disabled": True},
@@ -59,10 +114,16 @@ def send(bot, chat_id, session, text, options):
             or not isinstance(result.get("message_id"), int)):
         raise RuntimeError("Private delivery failed")
     with _store(bot) as db:
+        offered = time.time()
         db.execute("""INSERT INTO choices
             (token,chat,mid,sid,cwd,generation,expires,body,options) VALUES(?,?,?,?,?,?,?,?,?)""",
             (token, chat_id, result["message_id"], session["id"], session["cwd"],
-             session.get("conversation_generation", 0), time.time()+LIFETIME, text, json.dumps(options)))
+             session.get("conversation_generation", 0), offered+LIFETIME, text, json.dumps(options)))
+        if history_scope:
+            db.execute("""INSERT INTO choice_history
+                (token,scope,chat,sid,cwd,offered,body,options) VALUES(?,?,?,?,?,?,?,?)""",
+                (token, history_scope, chat_id, session["id"], session["cwd"],
+                 offered, text, json.dumps(options)))
 
 
 def _session(bot, row):
@@ -90,7 +151,7 @@ def broadcast_pending(bot):
                 })
 
 
-def _dispatch(bot, chat, session, question, selected):
+def _dispatch(bot, chat, session, question, selected, token=None):
     # Don't feed another question, a slash command, a shortcut, or a running goal.
     task = (
         "[Answer to a session question]\n"
@@ -101,7 +162,15 @@ def _dispatch(bot, chat, session, question, selected):
         "approval rules. Report the result here.\n"
         + json.dumps({"selected_action": selected, "notification": question}, ensure_ascii=False)
     )
-    bot._dispatch_session_input(chat, task, session)
+    if token:
+        task = _ChoiceTask(task)
+        task.choice_token = token
+    try:
+        if bot._dispatch_session_input(chat, task, session) is False:
+            finish(bot, task, "failed")
+    except Exception:
+        finish(bot, task, "failed")
+        raise
 
 
 def _custom_key(chat, session):
@@ -119,10 +188,13 @@ def take_text(bot, chat, session, text):
         bot.send_message(chat, "The custom answer expired. Send your message again as a new request.",
                          parse_mode=None, session_name=session["name"])
         return True
-    if text.strip().casefold() in ("cancel", "dismiss"):
+    dismissed = text.strip().casefold() in ("cancel", "dismiss")
+    with _store(bot) as db:
+        tracked = _decide(db, row["token"], "dismissed" if dismissed else "custom")
+    if dismissed:
         bot.send_message(chat, "Dismissed.", session_name=session["name"])
     else:
-        _dispatch(bot, chat, session, row["body"], text)
+        _dispatch(bot, chat, session, row["body"], text, row["token"] if tracked else None)
     return True
 
 
@@ -145,6 +217,9 @@ def answer(bot, query):
             options = json.loads(row["options"])
             if pick.isdigit() and int(pick) >= len(options):
                 return
+            # Commit the decision and consume the button in the same transaction.
+            decision = {"other": "typing", "dismiss": "dismissed"}.get(pick, "selected")
+            tracked = _decide(db, token, decision, int(pick) if pick.isdigit() else None)
             db.execute("DELETE FROM choices WHERE token=?", (token,))
     if not session:
         bot.send_message(chat, "This question expired or was already answered.", parse_mode=None)
@@ -167,6 +242,8 @@ def answer(bot, query):
     bot.send_message(chat, f"Selected for {name} — {selected}", parse_mode=None, session_name=name)
     # Recheck after the Telegram acknowledgement, which may have waited on the network.
     if _session(bot, row) is not session:
+        if tracked:
+            _record_outcome(bot, token, "failed")
         bot.send_message(chat, "The target session changed. No action was started.", parse_mode=None)
         return
-    _dispatch(bot, chat, session, row["body"], selected)
+    _dispatch(bot, chat, session, row["body"], selected, token if tracked else None)
