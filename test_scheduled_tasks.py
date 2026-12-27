@@ -658,6 +658,53 @@ class TestTriggerScheduledTask(unittest.TestCase):
         self.assertNotEqual(task["next_run"], old_next)
         self.assertGreater(task["next_run"], time.time())
 
+    def test_overlapping_cron_trigger_is_skipped_not_queued(self):
+        """12-16..12-19, life-companion (3): each Codex run outlasted a day, so every trigger
+        queued behind the previous run and started the moment it ended (back-to-back runs that
+        looked like double triggers). A trigger that overlaps its own run must be skipped."""
+        from unittest import mock
+        task = self._make_cron_task()
+        task["last_run"] = time.time() - 3600
+        task["session_name"] = "proj"
+        with mock.patch.dict(self.bot.active_processes, {"sched:sched_1": None}), \
+             mock.patch.dict(self.bot.message_queue, {}, clear=False):
+            self.bot._trigger_scheduled_task("sched_1", task)
+            self.assertNotIn("sched:sched_1", self.bot.message_queue, "nothing may be queued")
+        self.bot.handle_message.assert_not_called()
+        self.bot.handle_command.assert_not_called()
+        self.assertEqual(task["run_count"], 0, "a skip is not a run")
+        self.assertEqual(task["skip_count"], 1)
+        self.assertGreater(task["next_run"], time.time(), "must advance, or it re-fires every 30 s")
+        text = self.bot.send_message.call_args.args[1]
+        self.assertIn("skipped", text.lower())
+        self.assertEqual(self.bot.send_message.call_args.kwargs["session_name"], "proj")
+        self.bot.save_scheduled_tasks.assert_called()
+
+    def test_skips_while_an_earlier_trigger_is_still_queued(self):
+        from unittest import mock
+        task = self._make_cron_task()
+        task["prompt"] = "/codex check the stack"
+        with mock.patch.dict(self.bot.message_queue, {"sched:sched_1": ["check the stack"]}):
+            self.bot._trigger_scheduled_task("sched_1", task)
+            self.assertEqual(self.bot.message_queue["sched:sched_1"], ["check the stack"])
+        self.bot.handle_command.assert_not_called()
+
+    def test_other_sessions_being_busy_does_not_skip(self):
+        """Only the task's own run counts; the visible source session may be busy with chat."""
+        from unittest import mock
+        task = self._make_cron_task()
+        with mock.patch.dict(self.bot.active_processes, {"sid-proj": None}):
+            self.bot._trigger_scheduled_task("sched_1", task)
+        self.bot.handle_message.assert_called_once()
+        self.assertEqual(task["run_count"], 1)
+
+    def test_once_tasks_are_never_skipped(self):
+        from unittest import mock
+        task = self._make_once_task()
+        with mock.patch.dict(self.bot.active_processes, {"sched:sched_once": None}):
+            self.bot._trigger_scheduled_task("sched_once", task)
+        self.bot.handle_message.assert_called_once()
+
     def test_last_result_prepended_as_context(self):
         """When last_result exists, it's prepended to the prompt as context."""
         task = self._make_cron_task()

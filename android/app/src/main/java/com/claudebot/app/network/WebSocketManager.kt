@@ -38,6 +38,11 @@ data class WsMessage(
     val mimeType: String = "",
     val isImage: Boolean = false,
     val downloadPath: String = "",
+    // Typed-answer fields (for type="awaiting_answer"; uses `active` and `session` too)
+    val question: String = "",
+    val cancelData: String = "",
+    val cancelLabel: String = "",
+    val expiresAt: Long = 0L,     // epoch ms; 0 = no expiry
     // Goal fields (for type="goal")
     val goalEvent: String = "",    // started, milestone_started, milestone_completed, iteration, replan, completed, failed, paused, cancelled, escalation
     val goalId: String = "",
@@ -371,6 +376,10 @@ class WebSocketManager(
             mimeType = json.optString("mime_type", ""),
             isImage = json.optBoolean("is_image", false),
             downloadPath = json.optString("file_path", ""),
+            question = json.optString("question", ""),
+            cancelData = json.optString("cancel_data", ""),
+            cancelLabel = json.optString("cancel_label", ""),
+            expiresAt = json.optLong("expires_at", 0L),
             goalEvent = json.optString("event", ""),
             goalId = json.optString("goal_id", ""),
             goalTitle = json.optString("title", ""),

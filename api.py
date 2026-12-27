@@ -16,7 +16,7 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect, Query, Request
 from pydantic import BaseModel, ConfigDict, field_validator
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 
 import mission_monitors
 
@@ -27,6 +27,8 @@ _handle_command = None
 _handle_command_for_session = None
 _handle_message = None
 _handle_callback_query = None
+_list_question_forms = None
+_submit_question_form = None
 _is_allowed = None
 _get_active_session = None
 _get_session_id = None
@@ -159,6 +161,9 @@ def init_refs(**kwargs):
     _handle_command_for_session = kwargs.get("handle_command_for_session")
     _handle_message = kwargs["handle_message"]
     _handle_callback_query = kwargs["handle_callback_query"]
+    global _list_question_forms, _submit_question_form
+    _list_question_forms = kwargs.get("list_question_forms")
+    _submit_question_form = kwargs.get("submit_question_form")
     _is_allowed = kwargs["is_allowed"]
     _get_active_session = kwargs["get_active_session"]
     _get_session_id = kwargs["get_session_id"]
@@ -268,6 +273,11 @@ class CallbackRequest(BaseModel):
     chat_id: Optional[int] = None
     data: str
     message_id: int
+
+class QuestionFormRequest(BaseModel):
+    chat_id: Optional[int] = None
+    id: str
+    answers: List[str]
 
 class TaskActionRequest(BaseModel):
     chat_id: Optional[int] = None
@@ -749,6 +759,35 @@ def post_callback(req: CallbackRequest, _=Depends(verify_auth)):
     }
     _handle_callback_query(fake_query)
     return {"ok": True, "data": req.data}
+
+
+def _question_form_chat(chat_id):
+    chat_id = chat_id or _default_chat_id
+    if not chat_id:
+        raise HTTPException(status_code=400, detail="No chat_id provided and no default configured")
+    if not _is_allowed(chat_id):
+        raise HTTPException(status_code=403, detail="Chat ID not allowed")
+    return chat_id
+
+
+@app.get("/api/question-forms/{chat_id}")
+def get_question_forms(chat_id: int, _=Depends(verify_auth)):
+    """Open multi-part questions. chat_id 0 means the default chat."""
+    chat_id = _question_form_chat(chat_id)
+    return {"forms": _list_question_forms(chat_id) if _list_question_forms else []}
+
+
+@app.post("/api/question-forms")
+def post_question_form(req: QuestionFormRequest, _=Depends(verify_auth)):
+    """Answer every part of a multi-part question at once."""
+    chat_id = _question_form_chat(req.chat_id)
+    try:
+        delivered = bool(_submit_question_form and _submit_question_form(chat_id, req.id, req.answers))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not delivered:
+        raise HTTPException(status_code=410, detail="This question has expired or was already answered.")
+    return {"ok": True}
 
 
 @app.get("/api/status/{chat_id}")

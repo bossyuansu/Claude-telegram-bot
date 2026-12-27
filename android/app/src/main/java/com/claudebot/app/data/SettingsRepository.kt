@@ -118,6 +118,18 @@ class SettingsRepository(context: Context) {
         hiddenSessions = hiddenSessions - name
     }
 
+    /** Questions dismissed from the sticky bar, so a restart doesn't bring them back. */
+    val dismissedActionIds: Set<Int>
+        get() = (prefs.getStringSet("dismissed_action_ids", emptySet()) ?: emptySet())
+            .mapNotNull { it.toIntOrNull() }.toSet()
+
+    fun dismissAction(messageId: Int) {
+        // Message ids only grow, so keeping the newest 200 bounds the set without forgetting
+        // anything that can still be on screen.
+        val kept = (dismissedActionIds + messageId).sortedDescending().take(200)
+        prefs.edit().putStringSet("dismissed_action_ids", kept.map { it.toString() }.toSet()).apply()
+    }
+
     val isConfigured: Boolean
         get() = host.isNotBlank()
 

@@ -42,8 +42,11 @@ import androidx.compose.ui.platform.LocalContext
 import com.claudebot.app.ChatViewModel
 import com.claudebot.app.MonitorController
 import com.claudebot.app.network.ConnectionState
+import com.claudebot.app.ui.AwaitingAnswers
+import com.claudebot.app.ui.PendingActions
 import com.claudebot.app.ui.components.InputBar
 import com.claudebot.app.ui.components.MessageBubble
+import com.claudebot.app.ui.components.QuestionFormCard
 import com.claudebot.app.ui.theme.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -451,11 +454,16 @@ fun ChatScreen(viewModel: ChatViewModel) {
             if (!showSearch) {
                 val session by viewModel.currentSession
                 val switching by viewModel.isSwitchingSession
-                val action by viewModel.pendingAction
+                val viewFilter by viewModel.sessionFilter
+                // Questions still waiting, oldest first; the bar pages through the viewed session's.
+                val waiting = PendingActions.visible(viewModel.pendingActions, viewFilter)
+                val elsewhere = PendingActions.elsewhere(viewModel.pendingActions, viewFilter)
+                var actionCursor by remember { mutableStateOf(0) }
+                if (actionCursor > waiting.lastIndex) actionCursor = maxOf(0, waiting.lastIndex)
                 Column {
-                    // Sticky action bar for pending questions/approvals
-                    val currentAction = action
-                    if (currentAction != null) {
+                    // Sticky bar for questions/approvals still waiting for an answer
+                    val currentAction = waiting.getOrNull(actionCursor)
+                    if (currentAction != null || elsewhere.isNotEmpty()) {
                         Surface(
                             color = DarkSurface,
                             shadowElevation = 8.dp,
@@ -465,90 +473,166 @@ fun ChatScreen(viewModel: ChatViewModel) {
                                     .fillMaxWidth()
                                     .padding(12.dp)
                             ) {
-                                // Top row: "View full message" + Dismiss
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = "▲ Tap to view full message",
-                                        color = AccentOrangeLight,
-                                        fontSize = 11.sp,
-                                        modifier = Modifier
-                                            .clickable {
+                                if (currentAction != null) {
+                                    // Top row: view message · "1 of 3" pager · dismiss
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "\u25B2 View message",
+                                            color = AccentOrangeLight,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.clickable {
                                                 val idx = messages.indexOfFirst { it.messageId == currentAction.messageId }
                                                 if (idx >= 0) {
                                                     scope.launch { listState.animateScrollToItem(idx) }
                                                 }
                                             }
-                                            .padding(bottom = 6.dp)
-                                    )
-                                    Text(
-                                        text = "Dismiss",
-                                        color = Color.Gray,
-                                        fontSize = 11.sp,
-                                        modifier = Modifier
-                                            .clickable { viewModel.dismissPendingAction() }
-                                            .padding(bottom = 6.dp)
-                                    )
-                                }
-                                // Question text — scrollable for long plans
-                                Text(
-                                    text = currentAction.text,
-                                    color = BotText,
-                                    fontSize = 13.sp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 120.dp)
-                                        .verticalScroll(rememberScrollState())
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                // Action buttons
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    currentAction.buttons.flatten().forEach { btn ->
-                                        val isApprove = btn.text.contains("Approve", ignoreCase = true)
-                                        val isReject = btn.text.contains("Reject", ignoreCase = true)
-                                        if (isApprove) {
-                                            Button(
-                                                onClick = { viewModel.pressButton(currentAction.messageId, btn) },
-                                                modifier = Modifier.weight(1f),
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = ConnectedGreen,
-                                                    contentColor = UserBubbleText,
-                                                ),
-                                                shape = RoundedCornerShape(8.dp)
-                                            ) {
-                                                Text(btn.text, fontSize = 14.sp)
-                                            }
-                                        } else if (isReject) {
-                                            OutlinedButton(
-                                                onClick = { viewModel.pressButton(currentAction.messageId, btn) },
-                                                modifier = Modifier.weight(1f),
-                                                border = BorderStroke(1.dp, DisconnectedRed),
-                                                colors = ButtonDefaults.outlinedButtonColors(
-                                                    contentColor = DisconnectedRed,
-                                                ),
-                                                shape = RoundedCornerShape(8.dp)
-                                            ) {
-                                                Text(btn.text, fontSize = 14.sp)
-                                            }
-                                        } else {
-                                            OutlinedButton(
-                                                onClick = { viewModel.pressButton(currentAction.messageId, btn) },
-                                                modifier = Modifier.weight(1f),
-                                                border = BorderStroke(1.dp, AccentOrange),
-                                                colors = ButtonDefaults.outlinedButtonColors(
-                                                    contentColor = AccentOrange,
-                                                ),
-                                                shape = RoundedCornerShape(8.dp)
-                                            ) {
-                                                Text(btn.text, fontSize = 14.sp, maxLines = 1)
+                                        )
+                                        if (waiting.size > 1) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    text = "\u2039",
+                                                    color = if (actionCursor > 0) AccentOrangeLight else SessionLabel,
+                                                    fontSize = 18.sp,
+                                                    modifier = Modifier
+                                                        .clickable(enabled = actionCursor > 0) { actionCursor-- }
+                                                        .padding(horizontal = 10.dp)
+                                                )
+                                                Text(
+                                                    text = "${actionCursor + 1} of ${waiting.size} waiting",
+                                                    color = AccentOrangeLight,
+                                                    fontSize = 11.sp,
+                                                )
+                                                Text(
+                                                    text = "\u203A",
+                                                    color = if (actionCursor < waiting.lastIndex) AccentOrangeLight else SessionLabel,
+                                                    fontSize = 18.sp,
+                                                    modifier = Modifier
+                                                        .clickable(enabled = actionCursor < waiting.lastIndex) { actionCursor++ }
+                                                        .padding(horizontal = 10.dp)
+                                                )
                                             }
                                         }
+                                        Text(
+                                            text = "Dismiss",
+                                            color = Color.Gray,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.clickable {
+                                                viewModel.dismissPendingAction(currentAction.messageId)
+                                            }
+                                        )
+                                    }
+                                    // In the all-sessions view, say which session is asking.
+                                    if (viewFilter == null && currentAction.session.isNotEmpty()) {
+                                        Text(
+                                            text = currentAction.session,
+                                            color = SessionLabel,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.padding(bottom = 4.dp)
+                                        )
+                                    }
+                                    val form = viewModel.questionForms[currentAction.messageId]
+                                    if (form != null) {
+                                        QuestionFormCard(
+                                            form = form,
+                                            answers = viewModel.formAnswers(form),
+                                            submitting = viewModel.submittingForms[form.id] == true,
+                                            error = viewModel.formErrors[form.id],
+                                            onAnswer = { part, answer -> viewModel.setFormAnswer(form, part, answer) },
+                                            onSubmit = { viewModel.submitForm(form) },
+                                        )
+                                    } else {
+                                        // Question text — scrollable for long plans
+                                        Text(
+                                            text = currentAction.text,
+                                            color = BotText,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 120.dp)
+                                                .verticalScroll(rememberScrollState())
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        val buttons = currentAction.buttons.flatten()
+                                        if (PendingActions.sideBySide(currentAction.buttons)) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                buttons.forEach { btn ->
+                                                    PendingActionButton(btn.text, Modifier.weight(1f)) {
+                                                        viewModel.pressButton(currentAction.messageId, btn)
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            // One full-width row per option, so long labels stay readable.
+                                            Column(
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 260.dp)
+                                                    .verticalScroll(rememberScrollState())
+                                            ) {
+                                                buttons.forEach { btn ->
+                                                    PendingActionButton(btn.text, Modifier.fillMaxWidth(), maxLines = 2) {
+                                                        viewModel.pressButton(currentAction.messageId, btn)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Questions waiting in other sessions: count them, tap to go there.
+                                if (elsewhere.isNotEmpty()) {
+                                    val total = elsewhere.sumOf { it.second }
+                                    Text(
+                                        text = "\u2753 $total waiting in other sessions: " +
+                                            elsewhere.joinToString { (name, n) -> if (n > 1) "$name \u00D7$n" else name } +
+                                            " \u2014 tap to open",
+                                        color = AccentOrangeLight,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = if (currentAction != null) 10.dp else 0.dp)
+                                            .clickable { viewModel.setSessionFilter(elsewhere.first().first) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // The bot will take this session's next typed message as an answer (after
+                    // "Other", or a free-text question). Say so, and offer a way back out.
+                    val awaiting = AwaitingAnswers.current(
+                        viewModel.awaitingAnswers, viewFilter ?: session, System.currentTimeMillis())
+                    if (awaiting != null) {
+                        if (awaiting.expiresAt > 0) {
+                            LaunchedEffect(awaiting) {
+                                delay(maxOf(0L, awaiting.expiresAt - System.currentTimeMillis()))
+                                viewModel.expireAwaitingAnswer(awaiting.session, awaiting.expiresAt)
+                            }
+                        }
+                        Surface(color = DarkSurface) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "\u270E Your next message answers: ${awaiting.question}",
+                                    color = AccentOrangeLight,
+                                    fontSize = 12.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (awaiting.cancelData.isNotEmpty()) {
+                                    TextButton(onClick = { viewModel.cancelAwaitingAnswer(awaiting.session) }) {
+                                        Text(awaiting.cancelLabel.ifEmpty { "Cancel" }, fontSize = 12.sp, color = Color.Gray)
                                     }
                                 }
                             }
@@ -2175,4 +2259,41 @@ private fun EditScheduleDialog(
             }
         },
     )
+}
+
+/** One answer button in the question bar; Approve/Reject keep their green/red styling. */
+@Composable
+private fun PendingActionButton(
+    label: String,
+    modifier: Modifier,
+    maxLines: Int = 1,
+    onClick: () -> Unit,
+) {
+    val isApprove = label.contains("Approve", ignoreCase = true)
+    val isReject = label.contains("Reject", ignoreCase = true)
+    if (isApprove) {
+        Button(
+            onClick = onClick,
+            modifier = modifier,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ConnectedGreen,
+                contentColor = UserBubbleText,
+            ),
+            shape = RoundedCornerShape(8.dp)
+        ) {
+            Text(label, fontSize = 14.sp, maxLines = maxLines)
+        }
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            modifier = modifier,
+            border = BorderStroke(1.dp, if (isReject) DisconnectedRed else AccentOrange),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = if (isReject) DisconnectedRed else AccentOrange,
+            ),
+            shape = RoundedCornerShape(8.dp)
+        ) {
+            Text(label, fontSize = 14.sp, maxLines = maxLines)
+        }
+    }
 }

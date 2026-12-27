@@ -92,7 +92,7 @@ class TestCodexJsonStreamShape(unittest.TestCase):
 
     def test_non_fatal_item_errors_are_not_treated_as_turn_failures(self):
         """`item.completed` with item.type == "error" can be a WARNING (e.g. 'defaulting to
-        fallback metadata'). Only turn.failed/error are fatal, or a warning would blank a good
+        fallback metadata'). Only turn.failed is fatal, or a warning would blank a good
         reply."""
         item_errors = [e for e in self.events
                        if e.get("type", "").startswith("item.")
@@ -194,6 +194,76 @@ class TestPoisonedThreadAutoReset(unittest.TestCase):
         out, cmds = self._run([self.BLOCK], session)
         self.assertEqual(len(cmds), 1)
         self.assertIn("blocked by our safety systems", out)
+
+
+
+class TestTransientStreamErrors(unittest.TestCase):
+    """Only turn.failed is fatal. A top-level `error` can be a notice that Codex recovers from.
+
+    Codex sends `{"type": "error", "message": "Reconnecting... 1/5 ..."}` for every retried
+    reconnect. run_codex treated that like turn.failed, so a turn that then answered normally
+    got "Codex returned no response: Reconnecting..." appended to its reply.
+    """
+
+    RECONNECT = {"type": "error",
+                 "message": "Reconnecting... 1/5 (stream disconnected before completion)"}
+
+    def _run(self, events):
+        import contextlib
+        import io
+        log = io.StringIO()
+        with mock.patch("subprocess.Popen", return_value=_FakeProc(events)), \
+             mock.patch.object(bot, "save_sessions"), \
+             mock.patch.object(bot, "save_cli_last_response"), \
+             contextlib.redirect_stdout(log):
+            out = bot.run_codex("do the thing", cwd="/tmp", session={"name": "s"})
+        return out, log.getvalue()
+
+    def test_a_recovered_reconnect_does_not_taint_the_reply(self):
+        out, log = self._run([
+            {"type": "thread.started", "thread_id": "transient-test-thread"},
+            {"type": "turn.started"},
+            self.RECONNECT,
+            {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "all done"}},
+            {"type": "turn.completed", "usage": {}},
+        ])
+        self.assertEqual(out, "all done")
+        self.assertIn("Reconnecting... 1/5", log, "the notice must still reach the journal")
+
+    def test_a_failed_turn_still_reports_its_reason(self):
+        out, _ = self._run([
+            {"type": "thread.started", "thread_id": "transient-test-thread"},
+            self.RECONNECT,
+            {"type": "turn.failed", "error": {"message": "stream disconnected before completion"}},
+        ])
+        self.assertIn("Codex returned no response", out)
+        self.assertIn("stream disconnected before completion", out)
+        self.assertNotIn("Reconnecting", out, "the terminal reason wins over the retry notice")
+
+    def test_a_stream_that_dies_unfinished_reports_the_last_error(self):
+        """No turn.completed and no turn.failed: the top-level error is all there is."""
+        out, _ = self._run([
+            {"type": "thread.started", "thread_id": "transient-test-thread"},
+            {"type": "error", "message": "unexpected status 401 Unauthorized"},
+        ])
+        self.assertIn("Codex returned no response", out)
+        self.assertIn("401 Unauthorized", out)
+
+    def test_a_reroute_is_logged_and_leaves_the_reply_alone(self):
+        out, log = self._run([
+            {"type": "thread.started", "thread_id": "transient-test-thread"},
+            {"type": "item.completed", "item": {
+                "id": "i0", "type": "error",
+                "message": "model rerouted: gpt-6.3-astra -> gpt-6.2-sol (HighRiskCyberActivity)"}},
+            {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "answer"}},
+            {"type": "turn.completed", "usage": {}},
+        ])
+        self.assertEqual(out, "answer")
+        self.assertIn("[Codex] model rerouted: gpt-6.3-astra -> gpt-6.2-sol", log)
+
+    def test_warning_items_are_not_logged_as_reroutes(self):
+        self.assertFalse(bot._log_codex_reroute("Falling back to default model metadata"))
+        self.assertFalse(bot._log_codex_reroute(None))
 
 
 class TestRolloutIsTheAuthoritativeFailureRecord(unittest.TestCase):
@@ -303,6 +373,10 @@ class TestInteractivePathSurfacesErrorsToo(unittest.TestCase):
         """The app renders the WS 'done' text, so a notice only in final_chunk is invisible there."""
         self.assertRegex(self.body, r"_ws_done_text\s*=\s*f?\"?.*notice|notice.*_ws_done_text",
                          "the failure notice must be included in the WS done payload")
+
+    def test_it_logs_model_reroutes(self):
+        self.assertIn('"model.rerouted"', self.body,
+                      "the bridge forwards app-server model/rerouted; the bot must log it")
 
     def test_it_does_not_discard_the_thread(self):
         """2026-09-19: the same thread resumed fine minutes after two consecutive blocks, so the

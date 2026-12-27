@@ -9,6 +9,9 @@ from contextlib import closing, contextmanager
 
 PREFIX = "sq:"
 CALLBACK = re.compile(r"sq:([0-9a-f]{32}):([0-9]|other|dismiss)")
+# The app's "Answering" strip cancels a pending custom answer with this (same as typing cancel).
+CANCEL_PREFIX = "sqx:"
+CANCEL = re.compile(r"sqx:([0-9a-f]{32})")
 LIFETIME = 7 * 86400
 
 
@@ -177,11 +180,28 @@ def _custom_key(chat, session):
     return f"session-choice:{chat}:{session['id']}"
 
 
+def _awaiting(bot, chat, name, active, **details):
+    """Tell the app whether this session's next message is taken as a custom answer."""
+    notify = getattr(bot, "_ws_awaiting_answer", None)
+    if notify:
+        notify(chat, name, active, **details)
+
+
+def _mark(bot, row, answer, name):
+    """Show the choice on the question itself. Cosmetic, so it never blocks the dispatch."""
+    try:
+        bot._mark_question_answered(row["chat"], row["mid"], row["body"], answer, name)
+    except Exception as exc:
+        print("Could not mark session question:", type(exc).__name__, flush=True)
+
+
 def take_text(bot, chat, session, text):
     """Only after an explicit Other tap, in that session, for a short time."""
     if not session or not session.get("id"):
         return False
     row = bot.pending_questions.pop(_custom_key(chat, session), None)
+    if row:
+        _awaiting(bot, chat, session.get("name", ""), False)
     if not row or row["expires"] <= time.time():
         return False
     if _session(bot, row) is not session:
@@ -194,6 +214,7 @@ def take_text(bot, chat, session, text):
     if dismissed:
         bot.send_message(chat, "Dismissed.", session_name=session["name"])
     else:
+        _mark(bot, row, text, session["name"])
         _dispatch(bot, chat, session, row["body"], text, row["token"] if tracked else None)
     return True
 
@@ -226,17 +247,20 @@ def answer(bot, query):
         return
     name = session["name"]
     # A newer choice in the same session cancels a pending custom answer.
-    bot.pending_questions.pop(_custom_key(chat, session), None)
+    if bot.pending_questions.pop(_custom_key(chat, session), None) and pick != "other":
+        _awaiting(bot, chat, name, False)
     bot.edit_message_reply_markup(chat, mid, None, session_name=name)
     if pick == "dismiss":
         return
     if pick == "other":
+        expires = min(row["expires"], time.time()+300)
         bot.pending_questions[_custom_key(chat, session)] = {
-            **dict(row), "session_id": row["sid"], "chat_id": str(chat),
-            "expires": min(row["expires"], time.time()+300),
+            **dict(row), "session_id": row["sid"], "chat_id": str(chat), "expires": expires,
         }
         bot.send_message(chat, f"Type your instruction in {name} within five minutes, or type cancel.",
                          parse_mode=None, session_name=name)
+        _awaiting(bot, chat, name, True, question=row["body"], cancel_data=f"{CANCEL_PREFIX}{token}",
+                  cancel_label="Dismiss", message_id=mid, expires_at=int(expires * 1000))
         return
     selected = options[int(pick)]
     bot.send_message(chat, f"Selected for {name} — {selected}", parse_mode=None, session_name=name)
@@ -247,3 +271,22 @@ def answer(bot, query):
         bot.send_message(chat, "The target session changed. No action was started.", parse_mode=None)
         return
     _dispatch(bot, chat, session, row["body"], selected, token if tracked else None)
+    _mark(bot, row, selected, name)
+
+
+def cancel_custom(bot, chat, data):
+    """The app's cancel on an "Answering" strip: the same as typing cancel in that session."""
+    match = CANCEL.fullmatch(data or "")
+    if not match or str(chat) not in bot.ALLOWED_CHAT_IDS:
+        return
+    for key, row in list(bot.pending_questions.items()):
+        if key.startswith(f"session-choice:{chat}:") and row.get("token") == match[1]:
+            bot.pending_questions.pop(key, None)
+            with _store(bot) as db:
+                _decide(db, row["token"], "dismissed")
+            session = _session(bot, row)
+            name = session["name"] if session else ""
+            bot.send_message(chat, "Dismissed.", parse_mode=None, session_name=name)
+            _awaiting(bot, chat, name, False)
+            return
+    bot.send_message(chat, "Nothing to cancel: that answer was already used or expired.", parse_mode=None)
