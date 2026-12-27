@@ -26,7 +26,7 @@ _STATE_KEYS = [
     # Telegram poll cursor
     "last_update_id",
     # Session and process state
-    "user_sessions", "pending_questions", "active_processes",
+    "user_sessions", "pending_questions", "_codex_question_lock", "active_processes",
     "message_queue", "claude_autocontinue_count", "cancelled_sessions", "user_feedback_queue",
     # Live threading.Timer objects for pending auto-continues — dropping these on hot reload
     # silently cancels a scheduled resume (the on-disk schedule re-arms only on full restart).

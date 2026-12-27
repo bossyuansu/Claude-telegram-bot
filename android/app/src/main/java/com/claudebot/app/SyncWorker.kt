@@ -230,6 +230,14 @@ class SyncWorker(
                             buttons = actions
                         )
                     }
+                } else if (type == "reply_markup" && messageId > 0) {
+                    // The bot cleared a question's buttons (answered in Telegram or from a
+                    // notification, or expired) while we were in the background. Mirror it, or the
+                    // question bar, which is restored from these rows, would bring the question back.
+                    if (extractButtonsJson(json).isEmpty()) {
+                        dao.clearButtons(messageId)
+                        notificationsBySession.entries.removeIf { it.value.messageId == messageId }
+                    }
                 } else if (type == "stream" && json.optString("op") == "done") {
                     val finalText = buildTerminalText(json)
                     val fcJson = extractFileChangesJson(json)
@@ -272,8 +280,10 @@ class SyncWorker(
             settings.wsLastError = syncError
 
             // Notify only actionable or terminal events, grouped by session + deduped by message ID.
+            val waitingSessions = dao.getWithButtonsSince(System.currentTimeMillis() - PENDING_ACTION_MAX_AGE_MS)
+                .filter { it.messageId !in settings.dismissedActionIds }.map { it.session }
             for (candidate in notificationsBySession.values) {
-                showNotification(candidate, settings)
+                showNotification(candidate, settings, waitingSessions)
             }
             return if (syncError.isNotBlank()) Result.retry() else Result.success()
         } finally {
@@ -281,7 +291,9 @@ class SyncWorker(
         }
     }
 
-    private fun showNotification(candidate: NotificationCandidate, settings: SettingsRepository) {
+    private fun showNotification(
+        candidate: NotificationCandidate, settings: SettingsRepository, waitingSessions: List<String>,
+    ) {
         if (!settings.shouldNotifyEvent(candidate.session, candidate.messageId, candidate.eventType)) return
 
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
@@ -291,6 +303,8 @@ class SyncWorker(
             applicationContext, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        if (candidate.eventType == NOTIFY_EVENT_ACTIONABLE &&
+            postQuestionSummary(applicationContext, waitingSessions, pending)) return
         val preview = if (candidate.text.length > 180) candidate.text.take(180) + "..." else candidate.text
         val sessionTag = sessionNotificationTag(candidate.session)
         val title = if (candidate.eventType == NOTIFY_EVENT_ACTIONABLE) "Action Required" else candidate.session.ifEmpty { "Claude Bot" }

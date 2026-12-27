@@ -159,6 +159,36 @@ class SessionChoices(unittest.TestCase):
         choices.broadcast_pending(bot)
         self._ws_broadcast.assert_not_called()
 
+    def awaiting(self):
+        return [c.args[2] for c in self._ws_broadcast.call_args_list if c.args[1] == "awaiting_answer"]
+
+    def test_other_tells_the_app_with_a_dismiss_that_matches_typing_cancel(self):
+        self.send()
+        self.tap("other", mobile=True)
+        event = self.awaiting()[-1]
+        self.assertTrue(event["active"])
+        self.assertEqual(event["session"], "Planning")
+        self.assertEqual(event["cancel_data"], f"sqx:{self.token}")
+        self.assertGreater(event["expires_at"], 0)
+        bot.handle_callback_query({"id": "api_0", "message": {"message_id": 19, "chat": {"id": 41}},
+                                   "data": event["cancel_data"]})
+        self.assertFalse(self.awaiting()[-1]["active"])
+        self.assertFalse(choices.take_text(bot, 41, self.target, "no longer an answer"))
+        self.run_codex_task.assert_not_called()
+
+    def test_typed_answer_ends_the_awaiting_state(self):
+        self.send()
+        self.tap("other")
+        bot.handle_message(41, "Compare the two approaches", session=self.target)
+        self.assertFalse(self.awaiting()[-1]["active"])
+
+    def test_cancel_for_an_used_answer_is_harmless(self):
+        self.send()
+        self.tap("other")
+        self.assertTrue(choices.take_text(bot, 41, self.target, "cancel"))
+        choices.cancel_custom(bot, 41, f"sqx:{self.token}")
+        self.assertIn("Nothing to cancel", bot.send_message.call_args.args[1])
+
 
 if __name__ == "__main__":
     unittest.main()

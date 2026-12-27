@@ -245,6 +245,8 @@ last_update_id = 0
 # In-memory state
 user_sessions = {}  # chat_id -> {sessions: [], active: session_id}
 pending_questions = {}  # chat_id -> {questions: [], answers: {}, current_idx: 0, session}
+# Reuse across importlib.reload even when an older loader lacks the state key.
+_codex_question_lock = globals().get("_codex_question_lock") or threading.RLock()
 active_processes = {}  # session_id -> subprocess.Popen (allows parallel sessions)
 message_queue = {}  # session_id -> [queued messages]
 claude_autocontinue_count = {}  # session_id -> consecutive bot-injected "continue" turns (auto-continue budget)
@@ -1373,9 +1375,11 @@ def save_scheduled_tasks():
             print(f"Error saving scheduled tasks: {e}", flush=True)
 
 
-def create_scheduled_task(chat_id, prompt, schedule_type, cron_expr=None, run_at=None, cwd=None):
+def create_scheduled_task(chat_id, prompt, schedule_type, cron_expr=None, run_at=None, cwd=None,
+                          session_name=None, session_id=None):
     """Create a new scheduled task. Returns (task_id, task_dict) or raises ValueError.
     cwd: working directory for the task. If not provided, uses current directory.
+    session_name/session_id: originating app session used to label task output.
     """
     import uuid
     task_id = f"sched_{uuid.uuid4().hex[:8]}"
@@ -1404,6 +1408,8 @@ def create_scheduled_task(chat_id, prompt, schedule_type, cron_expr=None, run_at
         "id": task_id,
         "chat_id": str(chat_id),
         "cwd": cwd or os.getcwd(),
+        "session_name": session_name,
+        "session_id": session_id,
         "prompt": prompt,
         "schedule_type": schedule_type,
         "cron_expr": cron_expr,
@@ -4352,30 +4358,89 @@ def _save_sched_result(task_id, result_text):
     _ws_broadcast_schedule(chat_id, "updated", task_id, task)
 
 
-def _finalize_sched_result(result_text, strip_completion=False):
+def _finalize_sched_result(result_text, strip_completion=False, task_id=None):
     """If running inside a scheduled task, save accumulated output as last_result.
     No-ops for non-scheduled tasks. Called from task runner finally blocks."""
-    sched_name = getattr(_ws_session_override, 'name', None) or ""
-    if sched_name.startswith("sched:"):
-        if strip_completion:
-            result_text = result_text.split("———")[0].strip() if result_text else ""
-        else:
-            result_text = result_text.strip() if result_text else ""
-        _save_sched_result(sched_name[len("sched:"):], result_text)
+    if not task_id:
+        # Compatibility for scheduled runs started before task identity was decoupled
+        # from the visible session label.
+        sched_name = getattr(_ws_session_override, 'name', None) or ""
+        if sched_name.startswith("sched:"):
+            task_id = sched_name[len("sched:"):]
+    if not task_id:
+        return
+    if strip_completion:
+        result_text = result_text.split("———")[0].strip() if result_text else ""
+    else:
+        result_text = result_text.strip() if result_text else ""
+    _save_sched_result(task_id, result_text)
+
+
+def _skip_overlapping_scheduled_task(task_id, task, chat_id, prompt, visible_session_name):
+    """Skip a recurring trigger while the task's previous run is still going. Returns True if skipped.
+
+    A scheduled run executes in its own session `sched:<task_id>`. A Codex run that investigates,
+    fixes, merges and deploys can take more than a day, so the next trigger used to find that
+    session busy and queue behind it. The queued copy then started the moment the previous run
+    ended (life-companion (3), 12-16 to 12-19: back-to-back runs that looked like double triggers,
+    and a backlog that never drained). Like a cron job that forbids overlap, skip this trigger
+    and wait for the next scheduled time.
+    """
+    run_sid = f"sched:{task_id}"
+    with get_session_lock(run_sid):
+        reason = _session_busy_reason_unlocked(chat_id, run_sid)
+        if not reason and message_queue.get(run_sid):
+            reason = "a previous trigger is still queued"
+    if not reason:
+        return False
+
+    with _scheduled_tasks_lock:
+        nxt = _next_cron_run(task["cron_expr"], datetime.now())
+        task["next_run"] = nxt.timestamp() if nxt else None
+        task["skip_count"] = task.get("skip_count", 0) + 1
+        task["last_skipped"] = time.time()
+    save_scheduled_tasks()
+    _ws_broadcast_schedule(chat_id, "updated", task_id, task)
+    print(f"[Scheduler] Skipped {task_id}: {reason}", flush=True)
+
+    since = (f" (triggered {datetime.fromtimestamp(task['last_run']).strftime('%m-%d %H:%M')})"
+             if task.get("last_run") else "")
+    nxt_text = datetime.fromtimestamp(task["next_run"]).strftime("%m-%d %H:%M") if task.get("next_run") else "none"
+    send_message(chat_id,
+                 f"⏭ *Scheduled task skipped* — the previous run{since} is still in progress.\n"
+                 f"Task: _{prompt[:200]}_\nNext run: {nxt_text}",
+                 session_name=visible_session_name)
+    return True
 
 
 def _trigger_scheduled_task(task_id, task):
-    """Execute a due scheduled task. Session-free: uses stored cwd and last_result as context."""
+    """Execute a due scheduled task in isolation and label output with its source session."""
     chat_id = int(task["chat_id"])
     prompt = task.get("prompt", "")
     cwd = task.get("cwd", os.getcwd())
 
-    # Build a temporary session dict — not tied to any named session
+    source_session = None
+    if task.get("session_id"):
+        source_session = get_session_by_id(chat_id, task["session_id"])
+    visible_session_name = (
+        (source_session or {}).get("name")
+        or task.get("session_name")
+        or f"sched:{task_id}"
+    )
+
+    if task.get("schedule_type") == "cron" and _skip_overlapping_scheduled_task(
+            task_id, task, chat_id, prompt, visible_session_name):
+        return
+
+    # Keep execution state independent from the interactive session while routing
+    # messages back to the tab where the task was created.
     temp_session = {
-        "name": f"sched:{task_id}",
+        "id": f"sched:{task_id}",
+        "name": visible_session_name,
         "cwd": cwd,
         "history": [],
         "model": "sonnet",
+        "_scheduled_task_id": task_id,
     }
 
     # Prepend last run result as context if available (skip for slash commands —
@@ -4402,15 +4467,15 @@ def _trigger_scheduled_task(task_id, task):
     save_scheduled_tasks()
     _ws_broadcast_schedule(chat_id, "triggered", task_id, task)
 
-    # Use thread-local overrides for session and WS labeling — set BEFORE sending
-    # the trigger message so it doesn't pollute the active session's messages.
+    # Set thread-local overrides before the trigger message so every event is
+    # attributed to the task's source session rather than whichever tab is active.
     _active_session_override.session = temp_session
-    _ws_session_override.name = f"sched:{task_id}"
+    _ws_session_override.name = visible_session_name
 
     cwd_short = os.path.basename(cwd) or cwd
     send_message(chat_id, f"⏰ *Scheduled task triggered*\nDir: `{cwd_short}`\nTask: _{prompt[:200]}_")
     # All code paths (handle_command, handle_message) spawn child threads.
-    # The child thread's finally block will call _save_sched_result() with accumulated output.
+    # The child thread's finally block persists output using _scheduled_task_id.
     try:
         if effective_prompt.startswith("/"):
             handle_command(chat_id, effective_prompt)
@@ -4485,11 +4550,38 @@ def _check_interrupted(state_dict, chat_key):
     return None
 
 
+# `sandbox:/mnt/data/x.mp4` is ChatGPT's link convention for downloadable files. Codex models
+# fall back on it, and neither Telegram nor the app can open that scheme. On 2026-12-15 a dreamer
+# turn even ran `sudo mkdir /mnt/data` and copied videos there to make such a link. A plain
+# absolute path is tappable in the app (it prefills `/file <path>`).
+_SANDBOX_LINK_RE = re.compile(r"(?<![\w/])sandbox:(/[^\s()\[\]<>\"'`]+)")
+
+
+def _rewrite_sandbox_links(text):
+    """Turn `sandbox:/abs/path` into `/abs/path` when that file exists on this machine.
+
+    Anything that isn't an existing file is left alone, so prose or code that only mentions
+    the convention (`sandbox:/mnt/data/...`) is not rewritten into a dead path.
+    """
+    if not isinstance(text, str) or "sandbox:/" not in text:
+        return text
+
+    def _sub(m):
+        path = m.group(1).rstrip(".,;:!?")
+        if not os.path.isfile(path):
+            return m.group(0)
+        return path + m.group(1)[len(path):]
+
+    return _SANDBOX_LINK_RE.sub(_sub, text)
+
+
 def _ws_stream(chat_id, op, message_id, session="", **kwargs):
     """Send a WS-native stream event for the app.
     Unlike TG edits (full text, 1/sec), these carry lightweight deltas.
     ops: start, append, replace_last, tool, done
     """
+    if "text" in kwargs:
+        kwargs["text"] = _rewrite_sandbox_links(kwargs["text"])
     data = {"op": op, "message_id": message_id, "session": session, **kwargs}
     _ws_broadcast(chat_id, "stream", data)
 
@@ -4500,6 +4592,7 @@ def send_message(chat_id, text, reply_markup=None, parse_mode="Markdown", retrie
     Also broadcasts via WebSocket unless _ws_suppress is set (stream events replace it).
     session_name: if provided, use this as the WS session label instead of get_active_session().
     """
+    text = _rewrite_sandbox_links(text)
     max_len = 4000
     chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
     message_id = None
@@ -4597,6 +4690,7 @@ def edit_message(chat_id, message_id, text, parse_mode="Markdown", force=False, 
     """
     global _last_edit_cleanup
 
+    text = _rewrite_sandbox_links(text)
     if not message_id:
         if force:
             # No message_id but forced — send as new message instead
@@ -4764,17 +4858,17 @@ def edit_message_reply_markup(chat_id, message_id, reply_markup=None, session_na
         })
 
 
-def create_inline_keyboard(options):
-    """Create Telegram inline keyboard from options."""
+def create_inline_keyboard(options, prefix="opt_"):
+    """Create Telegram inline keyboard from options. `prefix` identifies the question."""
     keyboard = []
     for i, opt in enumerate(options):
         label = opt.get("label", opt) if isinstance(opt, dict) else str(opt)
         # Truncate long labels
         if len(label) > 60:
             label = label[:57] + "..."
-        keyboard.append([{"text": label, "callback_data": f"opt_{i}"}])
+        keyboard.append([{"text": label, "callback_data": f"{prefix}{i}"}])
     # Add "Other" option for custom input
-    keyboard.append([{"text": "📝 Other (type custom response)", "callback_data": "opt_other"}])
+    keyboard.append([{"text": "📝 Other (type custom response)", "callback_data": f"{prefix}other"}])
     return {"inline_keyboard": keyboard}
 
 
@@ -4784,7 +4878,9 @@ def send_pending_question(chat_id, pending):
     questions = pending.get("questions", [])
     if idx < len(questions):
         q = questions[idx]
-        keyboard = create_inline_keyboard(q.get("options", []))
+        # Tokened buttons name their question, so a tap can never answer a different one.
+        prefix = f"cl_{pending['token']}_{idx}_" if pending.get("token") else "opt_"
+        keyboard = create_inline_keyboard(q.get("options", []), prefix)
         total = len(questions)
         header = q.get("header", "Question")
         if total > 1:
@@ -4793,7 +4889,9 @@ def send_pending_question(chat_id, pending):
         # (this may be called from the main poll thread where _ws_session_override is unset)
         sess = pending.get("session")
         sess_name = sess.get("name", "") if sess else None
-        send_message(chat_id, f"*{header}*\n\n{q['question']}", reply_markup=keyboard, session_name=sess_name)
+        pending["message_text"] = f"{header}\n\n{q['question']}"
+        pending["message_id"] = send_message(chat_id, f"*{header}*\n\n{q['question']}",
+                                             reply_markup=keyboard, session_name=sess_name)
 
 
 def set_pending_questions(chat_id, questions, session):
@@ -4812,13 +4910,389 @@ def set_pending_questions(chat_id, questions, session):
         print(f"[DEBUG] Deduplicated {len(questions)} → {len(deduped)} questions", flush=True)
     questions = deduped
     chat_key = str(chat_id)
-    pending_questions[chat_key] = {
-        "questions": questions,
-        "answers": {},
-        "current_idx": 0,
-        "session": session,
-    }
-    send_pending_question(chat_id, pending_questions[chat_key])
+    # One entry per question set, keyed by token like Codex questions. This used to be a single
+    # slot per chat, and the buttons carried only the option number: a second session's question
+    # replaced the first, and tapping option 2 on the first message answered the second.
+    session_id = get_session_id(session) if session else chat_key
+    token = uuid.uuid4().hex[:16]
+    pending = {"kind": "claude", "token": token, "chat_id": chat_key, "session": session,
+               "session_id": session_id, "questions": questions, "answers": {}, "current_idx": 0}
+    with _codex_question_lock:
+        # Claude only asks again after a new turn, so a session's older questions are void.
+        for key, old in list(pending_questions.items()):
+            if (key.startswith("claude:") and old.get("chat_id") == chat_key
+                    and old.get("session_id") == session_id):
+                _drop_question(key, old)
+        pending_questions[f"claude:{token}"] = pending
+        send_pending_question(chat_id, pending)
+
+
+def _ws_awaiting_answer(chat_id, session_name, active, *, question="", cancel_data="",
+                        cancel_label="", message_id=0, expires_at=0):
+    """Tell the app whether a session's next typed message will be taken as an answer.
+
+    Sent by Claude and Codex questions and by session choices (local jobs and monitors) when
+    "Other" is tapped or a question takes free text, and again when that ends. `cancel_data`
+    is a callback the app's strip can send to back out.
+    """
+    try:
+        _ws_broadcast(int(chat_id), "awaiting_answer", {
+            "session": session_name or "", "active": bool(active),
+            "question": (question or "")[:300], "cancel_data": cancel_data if active else "",
+            "cancel_label": cancel_label if active else "", "message_id": int(message_id or 0),
+            "expires_at": int(expires_at or 0)})
+    except Exception:
+        pass
+
+
+def _set_question_awaiting(pending, value):
+    """Set a Claude/Codex question's typed-answer state and tell the app."""
+    was = bool(pending.get("awaiting_text"))
+    pending["awaiting_text"] = bool(value)
+    if was == bool(value):
+        return
+    questions = pending.get("questions") or [{}]
+    q = questions[min(pending.get("current_idx", 0), len(questions) - 1)]
+    prefix = "cq" if pending.get("kind") == "codex" else "cl"
+    back = f"{prefix}_{pending['token']}_{pending.get('current_idx', 0)}_back" if q.get("options") else ""
+    _ws_awaiting_answer(pending["chat_id"], (pending.get("session") or {}).get("name", ""), value,
+                        question=q.get("question", ""), cancel_data=back,
+                        cancel_label="Back to options", message_id=pending.get("message_id") or 0)
+
+
+def _drop_question(key, pending):
+    """Remove a Claude/Codex question: expire its buttons and end any typed-answer state."""
+    pending_questions.pop(key, None)
+    if pending.get("message_id"):
+        edit_message_reply_markup(pending["chat_id"], pending["message_id"], None,
+                                  session_name=(pending.get("session") or {}).get("name", ""))
+    if pending.get("awaiting_text"):
+        _set_question_awaiting(pending, False)
+
+
+_CLAUDE_QUESTION_CALLBACK = re.compile(r"cl_([0-9a-f]{16})_(\d+)_(other|back|\d+)")
+
+
+def _mark_question_answered(chat_id, message_id, text, answer, session_name=""):
+    """Leave the choice on the question itself ("✓ Answered: ...") and retire its buttons."""
+    if not message_id or not text:
+        return
+    note = f"\n\n✓ Answered: {answer}"[:1500]
+    was_suppressed = getattr(_ws_suppress, "active", False)
+    _ws_suppress.active = False
+    try:
+        edit_message(int(chat_id), message_id, text[:3900 - len(note)] + note, parse_mode=None,
+                     force=True, session_name=session_name)
+        edit_message_reply_markup(int(chat_id), message_id, None, session_name=session_name)
+    finally:
+        _ws_suppress.active = was_suppressed
+
+
+def _mark_pending_answered(pending, answer):
+    _mark_question_answered(pending["chat_id"], pending.get("message_id"), pending.get("message_text"),
+                            answer, (pending.get("session") or {}).get("name", ""))
+
+
+def _claude_answer_text(pending):
+    questions, answers = pending["questions"], pending["answers"]
+    if len(answers) == 1:
+        return answers[0]
+    return "\n".join(f"{questions[i].get('header', f'Q{i+1}')}: {answers[i]}" for i in range(len(answers)))
+
+
+def list_question_forms(chat_id):
+    """Open multi-part questions, for the app to show as one form instead of part by part."""
+    forms = []
+    with _codex_question_lock:  # also waits for a question that is still being sent
+        for key, pending in list(pending_questions.items()):
+            if not key.startswith(("claude:", "codex:")) or pending.get("chat_id") != str(chat_id):
+                continue
+            questions = pending["questions"]
+            if len(questions) < 2 or (key.startswith("codex:") and not _codex_question_live(pending)):
+                continue
+            parts = []
+            for i, q in enumerate(questions):
+                stored = pending["answers"].get(q.get("id") if key.startswith("codex:") else i)
+                if isinstance(stored, dict):
+                    stored = stored["answers"][0]
+                parts.append({
+                    "header": q.get("header") or "", "question": q.get("question") or "",
+                    "answer": stored or "",
+                    "options": [{"label": o.get("label", ""), "description": o.get("description") or ""}
+                                if isinstance(o, dict) else {"label": str(o), "description": ""}
+                                for o in q.get("options") or []]})
+            forms.append({"id": key, "message_id": pending.get("message_id") or 0,
+                          "session": (pending.get("session") or {}).get("name", ""), "parts": parts})
+    return forms
+
+
+def submit_question_form(chat_id, form_id, answers):
+    """Answer every part of one question at once. Returns False if it is no longer open."""
+    answers = [str(a).strip() for a in answers]
+    deliver = None
+    with _codex_question_lock:
+        pending = pending_questions.get(form_id) if form_id.startswith(("claude:", "codex:")) else None
+        if not pending or pending.get("chat_id") != str(chat_id):
+            return False
+        questions = pending["questions"]
+        if len(answers) != len(questions) or not all(answers):
+            raise ValueError("Every part needs an answer")
+        is_codex = form_id.startswith("codex:")
+        if is_codex and not _codex_question_live(pending):
+            _drop_question(form_id, pending)
+            return False
+        _set_question_awaiting(pending, False)
+        session = pending.get("session")
+        if is_codex:
+            pending["answers"] = {q["id"]: {"answers": [a]} for q, a in zip(questions, answers)}
+            delivered = _finish_codex_question(pending)
+        else:
+            pending["answers"] = dict(enumerate(answers))
+            pending_questions.pop(form_id, None)
+            deliver, delivered = _claude_answer_text(pending), True
+        if delivered:
+            _mark_pending_answered(pending, "\n" + "\n".join(
+                f"• {q.get('header') or f'Q{i+1}'}: {a}" for i, (q, a) in enumerate(zip(questions, answers))))
+    if deliver:
+        _deliver_claude_answer(int(chat_id), session, deliver)
+    return delivered
+
+
+def _record_claude_answer(chat_id, pending, answer):
+    """Store one answer (lock held). Returns the combined reply once every part is answered."""
+    idx = pending["current_idx"]
+    pending["answers"][idx] = answer
+    pending["current_idx"] = idx + 1
+    _set_question_awaiting(pending, False)
+    _mark_pending_answered(pending, answer)
+    questions = pending["questions"]
+    if pending["current_idx"] < len(questions):
+        send_pending_question(int(chat_id), pending)
+        return None
+    pending_questions.pop(f"claude:{pending['token']}", None)
+    return _claude_answer_text(pending)
+
+
+def _deliver_claude_answer(chat_id, session, answer_text):
+    """Send an answer to its session's Claude, queueing it if that session is busy.
+
+    The old path set active_processes[session] unconditionally, which overwrote a running
+    process's entry and started a second Claude on the same session.
+    """
+    if not session:
+        return
+    s_id = get_session_id(session)
+    name = session.get("name", "")
+    with get_session_lock(s_id):
+        if s_id in active_processes:
+            message_queue.setdefault(s_id, []).append(answer_text)
+            send_message(chat_id, f"📋 _Answer queued for `{name}`. It will be sent after the current task._",
+                         session_name=name)
+            return
+        active_processes[s_id] = None
+        _ws_busy(chat_id, True, name)
+    run_claude_in_thread(chat_id, answer_text, session)
+
+
+def _handle_claude_question_callback(chat_id, message_id, data):
+    match = _CLAUDE_QUESTION_CALLBACK.fullmatch(data)
+    with _codex_question_lock:
+        pending = pending_questions.get(f"claude:{match[1]}") if match else None
+        if (not pending or pending["chat_id"] != str(chat_id)
+                or pending["current_idx"] != int(match[2])):
+            send_message(chat_id, "This question has expired or was already answered.")
+            return
+        session = pending.get("session")
+        sess_name = (session or {}).get("name", "")
+        choice = match[3]
+        if choice == "back":
+            # From the app's "Answering" strip: forget the typed answer, show the options again.
+            if pending.get("awaiting_text"):
+                _set_question_awaiting(pending, False)
+                if pending.get("message_id"):
+                    edit_message_reply_markup(chat_id, pending["message_id"], None, session_name=sess_name)
+                send_pending_question(chat_id, pending)
+            return
+        if choice == "other":
+            send_message(chat_id, "Please type your response in this session.", session_name=sess_name)
+            _set_question_awaiting(pending, True)
+            return
+        options = pending["questions"][pending["current_idx"]].get("options", [])
+        if int(choice) >= len(options):
+            return
+        selected = options[int(choice)]
+        label = selected.get("label", selected) if isinstance(selected, dict) else str(selected)
+        send_message(chat_id, f"Selected: *{label}*", session_name=sess_name)
+        answer_text = _record_claude_answer(chat_id, pending, label)
+    if answer_text:
+        _deliver_claude_answer(chat_id, session, answer_text)
+
+
+def _handle_claude_question_text(chat_id, text, session):
+    """A typed answer after "Other", accepted only in the session that asked."""
+    session_id = get_session_id(session) if session else str(chat_id)
+    with _codex_question_lock:
+        for key, pending in list(pending_questions.items()):
+            if (key.startswith("claude:") and pending["chat_id"] == str(chat_id)
+                    and pending["session_id"] == session_id and pending.get("awaiting_text")):
+                target = pending.get("session") or session
+                answer_text = _record_claude_answer(chat_id, pending, text)
+                break
+        else:
+            return False
+    if answer_text:
+        _deliver_claude_answer(chat_id, target, answer_text)
+    return True
+
+
+def _send_codex_question_message(pending, text, reply_markup=None):
+    """Questions must reach WS even while legacy streaming messages are suppressed."""
+    was_suppressed = getattr(_ws_suppress, "active", False)
+    _ws_suppress.active = False
+    try:
+        return send_message(pending["chat_id"], text, reply_markup=reply_markup,
+                            parse_mode=None, session_name=(pending.get("session") or {}).get("name", ""))
+    finally:
+        _ws_suppress.active = was_suppressed
+
+
+def _send_codex_question(pending):
+    idx = pending["current_idx"]
+    question = pending["questions"][idx]
+    options = question.get("options") or []
+    prefix = f"cq_{pending['token']}_{idx}_"
+    rows = [[{"text": opt["label"][:60], "callback_data": prefix + str(i)}]
+            for i, opt in enumerate(options)]
+    # Free-text answers are supported for every native Codex question.
+    if options:
+        rows.append([{"text": "📝 Other (type custom response)", "callback_data": prefix + "other"}])
+    total = len(pending["questions"])
+    header = question.get("header") or "Codex question"
+    if total > 1:
+        header += f" ({idx + 1}/{total})"
+    descriptions = "\n".join(f"• {opt['label']}: {opt['description']}" for opt in options if opt.get("description"))
+    text = f"{header}\n\n{question['question']}"
+    if descriptions:
+        text += "\n\n" + descriptions
+    if not options:
+        text += "\n\nType your response in this session."
+    # Keep the keyboard and returned message id on a single Telegram message.
+    pending["message_text"] = text[:3900]
+    pending["message_id"] = _send_codex_question_message(pending, text[:3900],
+                                                       {"inline_keyboard": rows} if rows else None)
+    # A question without options can only be answered by typing.
+    _set_question_awaiting(pending, not options)
+
+
+def _register_codex_question(chat_id, session, process, event):
+    params = event.get("params", {})
+    questions = params.get("questions") or []
+    if not questions:
+        process.stdin.write((json.dumps({"type": "user_input.response", "request_id": event["request_id"],
+                                        "answers": {}}) + "\n").encode("utf-8"))
+        process.stdin.flush()
+        return
+    with _codex_question_lock:
+        # Repeated protocol notifications must not show a second copy.
+        if any(p.get("process") is process and p.get("request_id") == event["request_id"]
+               for key, p in pending_questions.items() if key.startswith("codex:")):
+            return
+        token = uuid.uuid4().hex[:16]
+        pending = {"kind": "codex", "token": token, "chat_id": str(chat_id), "session": session,
+                   "session_id": get_session_id(session) if session else str(chat_id),
+                   "process": process, "request_id": event["request_id"],
+                   "questions": questions, "answers": {}, "current_idx": 0}
+        pending_questions[f"codex:{token}"] = pending
+        _send_codex_question(pending)
+
+
+def _codex_question_live(pending):
+    process = pending["process"]
+    return process.poll() is None and active_processes.get(pending["session_id"]) is process
+
+
+def _clear_codex_questions(process, request_id=None):
+    """Expire only this process's requests on completion, cancellation or resolution."""
+    with _codex_question_lock:
+        for key, pending in list(pending_questions.items()):
+            if not key.startswith("codex:") or pending.get("process") is not process:
+                continue
+            if request_id is not None and pending["request_id"] != request_id:
+                continue
+            _drop_question(key, pending)
+
+
+def _answer_codex_question(pending, answer):
+    """Called with the registry lock held; send one complete native answer result."""
+    idx = pending["current_idx"]
+    question = pending["questions"][idx]
+    pending["answers"][question["id"]] = {"answers": [answer]}
+    _set_question_awaiting(pending, False)
+    _mark_pending_answered(pending, answer)
+    pending["current_idx"] += 1
+    if pending["current_idx"] < len(pending["questions"]):
+        _send_codex_question(pending)
+        return
+    _finish_codex_question(pending)
+
+
+def _finish_codex_question(pending):
+    """Send the collected answers to the waiting Codex process. Returns whether it got them."""
+    pending_questions.pop(f"codex:{pending['token']}", None)
+    try:
+        payload = {"type": "user_input.response", "request_id": pending["request_id"],
+                   "answers": pending["answers"]}
+        pending["process"].stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        pending["process"].stdin.flush()
+        _send_codex_question_message(pending, "Answer sent to Codex.")
+        return True
+    except (BrokenPipeError, OSError, ValueError):
+        _send_codex_question_message(pending, "This Codex question has expired. Send your answer as a new message.")
+        return False
+
+
+def _handle_codex_question_callback(chat_id, message_id, data):
+    match = re.fullmatch(r"cq_([0-9a-f]{16})_(\d+)_(other|back|\d+)", data)
+    with _codex_question_lock:
+        pending = pending_questions.get(f"codex:{match[1]}") if match else None
+        going_back = bool(match) and match[3] == "back"
+        if (not pending or pending["chat_id"] != str(chat_id) or
+                pending.get("message_id") != message_id or pending["current_idx"] != int(match[2]) or
+                not _codex_question_live(pending) or bool(pending.get("awaiting_text")) != going_back):
+            send_message(chat_id, "This Codex question has expired or was already answered.")
+            return
+        options = pending["questions"][pending["current_idx"]].get("options") or []
+        choice = match[3]
+        if choice == "back":
+            # From the app's "Answering" strip: forget the typed answer and re-offer the options.
+            if not options:
+                return
+            _set_question_awaiting(pending, False)
+            _send_codex_question(pending)
+            return
+        if choice != "other" and int(choice) >= len(options):
+            return
+        edit_message_reply_markup(chat_id, message_id, None,
+                                  session_name=(pending.get("session") or {}).get("name", ""))
+        if choice == "other":
+            _send_codex_question_message(pending, "Type your response in this session.")
+            _set_question_awaiting(pending, True)
+        else:
+            _answer_codex_question(pending, options[int(choice)]["label"])
+
+
+def _handle_codex_question_text(chat_id, text, session):
+    session_id = get_session_id(session) if session else str(chat_id)
+    with _codex_question_lock:
+        for key, pending in list(pending_questions.items()):
+            if (key.startswith("codex:") and pending["chat_id"] == str(chat_id) and
+                    pending["session_id"] == session_id and pending.get("awaiting_text")):
+                if not _codex_question_live(pending):
+                    _clear_codex_questions(pending["process"])
+                    continue
+                _answer_codex_question(pending, text)
+                return True
+    return False
 
 
 def parse_claude_output(output):
@@ -5001,6 +5475,93 @@ def format_tool_status(tool_name, path=""):
         return f"\n\n🔧 _{tool_name}:_ `{shorten_path(path)}`"
     else:
         return f"\n\n🔧 _{tool_name}_"
+
+
+# Codex items shown only as a transient status line (they add no reply text and no file record).
+_CODEX_STATUS_ITEM_TYPES = {"context_compaction", "web_search", "mcp_tool_call", "tool_call", "todo_list"}
+# Code Mode's cell tools. From 0.178, `codex exec --json` reports every cell as a tool_call "exec"
+# (polled with "wait"), and the commands inside a cell arrive as their own items, so a status
+# line for the cell itself only repeats "🔧 Tool: exec" before each command.
+_CODEX_CODE_MODE_TOOLS = {"exec", "wait"}
+
+
+def _codex_item_status(item):
+    """(emoji, label, detail) status for a Codex item the reply doesn't otherwise show, or None.
+
+    `codex exec --json` emits web_search, mcp_tool_call and todo_list items (tool_call from 0.178),
+    and codex_bot_bridge.py maps the app-server's contextCompaction/webSearch/mcpToolCall/
+    dynamicToolCall items and plan updates onto the same shapes. Labels must not contain `_`:
+    they go inside Telegram Markdown italics. `detail` is never empty, because the app renders
+    unknown tools as "🔧 label: `detail`".
+    """
+    if not isinstance(item, dict):
+        return None
+    itype = item.get("type")
+    if itype == "context_compaction":
+        # Remote compaction of a long thread takes 1.5-3 min with no other output, so without a
+        # status the turn looks frozen, and users have cancelled turns mid-compaction.
+        return ("🗜", "Compacting context", "long threads can take a few minutes")
+    if itype == "web_search":
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        kind = str(action.get("type") or "").replace("_", "").lower()  # open_page / openPage
+        if kind == "openpage" and action.get("url"):
+            return ("🔍", "Opening page", action["url"])
+        if kind == "findinpage" and (action.get("pattern") or action.get("url")):
+            return ("🔍", "Searching page", action.get("pattern") or action.get("url"))
+        queries = action.get("queries") if isinstance(action.get("queries"), list) else []
+        query = item.get("query") or action.get("query") or (queries[0] if queries else "")
+        return ("🔍", "Web search", query or "searching…")
+    if itype == "mcp_tool_call":
+        server, tool = item.get("server") or "", item.get("tool") or ""
+        return ("🔌", "MCP tool", " · ".join(p for p in (server, tool) if p) or "…")
+    if itype == "tool_call":
+        tool = item.get("tool") or ""
+        if tool in _CODEX_CODE_MODE_TOOLS:
+            return None
+        return ("🔧", "Tool", tool or "…")
+    if itype == "todo_list":
+        steps = [s for s in item.get("items") or [] if isinstance(s, dict)]
+        if not steps:
+            return None
+        done = sum(1 for s in steps if s.get("completed"))
+        current = (next((s for s in steps if s.get("in_progress")), None)
+                   or next((s for s in steps if not s.get("completed")), None))
+        return ("📋", f"Plan {done}/{len(steps)}", (current or {}).get("text") or "all steps done")
+    return None
+
+
+def _format_codex_item_status(status):
+    """Telegram status line for a _codex_item_status() tuple."""
+    emoji, label, detail = status
+    detail = str(detail or "").replace("`", "'").replace("\n", " ").strip()
+    if len(detail) > 80:
+        detail = detail[:77] + "..."
+    return f"\n\n{emoji} _{label}:_ `{detail}`" if detail else f"\n\n{emoji} _{label}_"
+
+
+def _show_codex_item_status(chat_id, item, etype, *, ws_mid, ws_session, tg_mid, chunk_text,
+                            last_update, update_interval=1.0):
+    """Show a status line for a status-only Codex item (see _CODEX_STATUS_ITEM_TYPES).
+
+    Sends the app a WS `tool` event and edits the Telegram message (throttled, except for
+    compaction: nothing else arrives during it, so a skipped edit would never be retried).
+    Returns (current_tool, last_update). current_tool is the label while the item is running
+    and None once it is done, so the periodic "🔧 <tool>" suffix stops showing it.
+    """
+    status = _codex_item_status(item)
+    itype = item.get("type")
+    finished = etype == "item.completed"
+    # Most items carry nothing new on completion; a web search only learns its query then.
+    if not status or (finished and itype != "web_search"):
+        return None, last_update
+    _ws_stream(chat_id, "tool", ws_mid, session=ws_session, tool=status[1], path=status[2])
+    now = time.time()
+    urgent = itype == "context_compaction"
+    if tg_mid and (urgent or now - last_update >= update_interval):
+        display_text = chunk_text if chunk_text.strip() else "⏳"
+        edit_message(chat_id, tg_mid, display_text + _format_codex_item_status(status), force=urgent)
+        last_update = now
+    return (None if finished else status[1]), last_update
 
 
 # Permission detection patterns (Option B: detect and prompt user)
@@ -6399,6 +6960,25 @@ def _codex_error_text(err):
     return text
 
 
+_CODEX_REROUTE_PREFIX = "model rerouted:"
+
+
+def _log_codex_reroute(message, from_model=None, to_model=None, reason=None):
+    """Log when the server ran a turn on a different model than the bot asked for.
+
+    `codex exec --json` reports a reroute only as an `error` item whose text starts with
+    "model rerouted: FROM -> TO (REASON)". Warnings share that item type, so match the prefix.
+    The bridge passes the app-server `model/rerouted` fields instead. Returns True if logged.
+    """
+    if from_model or to_model:
+        message = f"{_CODEX_REROUTE_PREFIX} {from_model} -> {to_model} ({reason})"
+    text = str(message or "").strip()
+    if not text.lower().startswith(_CODEX_REROUTE_PREFIX):
+        return False
+    print(f"[Codex] {text[:300]}", flush=True)
+    return True
+
+
 def _codex_rollout_path(thread_id):
     """Newest rollout JSONL for a codex thread, or None."""
     if not thread_id:
@@ -6577,7 +7157,11 @@ def run_codex(prompt, cwd=None, session=None, stale_timeout=300, chat_id=None, w
 
         # Parse JSONL output to extract agent messages and session ID
         accumulated_text = ""
-        stream_error = ""  # first fatal error on the JSON stream (turn.failed / error)
+        stream_error = ""  # first fatal error on the JSON stream (turn.failed)
+        # Latest top-level `error`. Codex also sends these for notices it recovers from
+        # ("Reconnecting... 1/5"), so one only counts if the turn never finishes.
+        transient_error = ""
+        turn_completed = False
         thread_id = None
         item_text_lengths = {}  # item_id -> length of text already appended
         processed_item_ids = set()
@@ -6599,9 +7183,22 @@ def run_codex(prompt, cwd=None, session=None, stale_timeout=300, chat_id=None, w
                     # safety classifier returning misalignment_policy_violation. That arrives ONLY
                     # on the JSON stream, never on stderr, so _codex_stderr_reason never saw it and
                     # the user just got a blank reply with no hint anything went wrong.
-                    elif etype in ("turn.failed", "error"):
+                    elif etype == "turn.failed":
                         err = event.get("error") if isinstance(event.get("error"), dict) else event
                         stream_error = stream_error or _codex_error_text(err)
+
+                    # A top-level `error` alone is not a failure. Codex emits one for every retried
+                    # reconnect too, and a turn that then succeeded used to get "Codex returned no
+                    # response: Reconnecting..." appended to its reply. A real failure always
+                    # ends in turn.failed; this is kept only for a stream that dies before that.
+                    elif etype == "error":
+                        err = event.get("error") if isinstance(event.get("error"), dict) else event
+                        transient_error = _codex_error_text(err) or transient_error
+                        print(f"[Codex] stream error (fatal only if the turn never finishes): "
+                              f"{transient_error[:200]}", flush=True)
+
+                    elif etype == "turn.completed":
+                        turn_completed = True
 
                     elif etype in ["item.started", "item.updated", "item.completed"]:
                         item = event.get("item", {})
@@ -6640,6 +7237,11 @@ def run_codex(prompt, cwd=None, session=None, stale_timeout=300, chat_id=None, w
                                         current_chunk_text += spacing + new_text
                                         _ws_stream(chat_id, "append", ws_msg_id, session=ws_session, text=spacing + new_text)
 
+                        # The server can silently run a turn on another model than requested.
+                        # Codex reports it only as an `error` item (warnings use the same type).
+                        elif itype == "error" and etype == "item.completed":
+                            _log_codex_reroute(item.get("message"))
+
                         elif itype == "command_execution":
                             cmd_str = item.get("command", "")
                             if etype == "item.started":
@@ -6656,6 +7258,12 @@ def run_codex(prompt, cwd=None, session=None, stale_timeout=300, chat_id=None, w
                                         last_update = now
                             elif etype == "item.completed":
                                 pass
+
+                        elif itype in _CODEX_STATUS_ITEM_TYPES and streaming:
+                            _, last_update = _show_codex_item_status(
+                                chat_id, item, etype, ws_mid=ws_msg_id, ws_session=ws_session,
+                                tg_mid=ws_msg_id, chunk_text=current_chunk_text,
+                                last_update=last_update, update_interval=update_interval)
 
                         elif itype == "file_change" and etype == "item.completed":
                             changes = item.get("changes", [])
@@ -6696,6 +7304,11 @@ def run_codex(prompt, cwd=None, session=None, stale_timeout=300, chat_id=None, w
             print(f"[Codex] Session ID saved: {thread_id}", flush=True)
 
         result = accumulated_text.strip()
+
+        # Neither turn.completed nor turn.failed: the stream died (crash, startup error, kill),
+        # so the last top-level error is the best reason there is.
+        if not stream_error and transient_error and not turn_completed:
+            stream_error = transient_error
 
         # A blocked or failed turn yields no agent_message. Returning "" showed the user a blank
         # reply; say why instead. Only substitute when there is nothing to show — a turn that
@@ -7223,6 +7836,8 @@ def run_codex_task(chat_id, task, cwd, session=None):
         _ws_stream_open = False
         _ws_stream_mid = 0
         _ws_stream_label = ""
+        _ws_turn_text_start = 0
+        _ws_turn_file_start = 0
         _ws_session_override.name = session.get("name", "") if session else ""
         _bind_codex_model(session)
         try:
@@ -7261,29 +7876,17 @@ def run_codex_task(chat_id, task, cwd, session=None):
 
             send_message(chat_id, f"🔍 *{mode} Codex*\nModel: `{_codex_model()}`\nTask: _{task[:100]}_")
 
-            # Build command — resume existing session or start new
+            # App-server keeps the native question channel open for button answers.
+            cmd = [sys.executable, str(Path(__file__).with_name("codex_bot_bridge.py")),
+                   "--model", _codex_model(), "--cwd", cwd, "--reasoning", "xhigh"]
             if codex_sid:
-                cmd = [
-                    "codex", "exec",
-                    "-m", _codex_model(),
-                    "-c", 'model_reasoning_effort="xhigh"',
-                    "--dangerously-bypass-approvals-and-sandbox", "--json",
-                    "resume", codex_sid,
-                    current_task
-                ]
-            else:
-                cmd = [
-                    "codex", "exec",
-                    "-m", _codex_model(),
-                    "-c", 'model_reasoning_effort="xhigh"',
-                    "--dangerously-bypass-approvals-and-sandbox", "--json",
-                    current_task
-                ]
+                cmd.extend(["--resume", codex_sid])
+            cmd.extend(["--", current_task])
 
             process = subprocess.Popen(
                 cmd, cwd=cwd,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,  # codex blocks reading stdin if it's a tty/pipe; feed EOF explicitly
+                stdin=subprocess.PIPE,
                 start_new_session=True
             )
 
@@ -7371,6 +7974,49 @@ def run_codex_task(chat_id, task, cwd, session=None):
 
                     if etype == "thread.started":
                         new_thread_id = event.get("thread_id")
+                        if new_thread_id and session:
+                            session["codex_session_id"] = new_thread_id
+                            save_sessions(force=True)
+
+                    elif etype == "turn.started" and not _ws_stream_open:
+                        # The bridge stays alive for unanswered async questions. A reply to a
+                        # finished turn starts a new turn, with a new bubble after the answer.
+                        _ws_turn_text_start = len(accumulated_text)
+                        _ws_turn_file_start = len(file_changes)
+                        current_chunk_text = ""
+                        current_tool = None
+                        last_update = 0
+                        message_id = send_message(chat_id, "⏳ _Codex working..._")
+                        message_ids.append(message_id)
+                        _ws_stream_mid = message_id
+                        _ws_stream(chat_id, "start", _ws_stream_mid, session=_codex_stream_session)
+                        _ws_stream_open = True
+
+                    elif etype == "turn.waiting_for_input" and _ws_stream_open:
+                        # Finish this reply even though the question channel remains open.
+                        # Otherwise subsequent answers append into an hours-old bubble and its
+                        # reconnect snapshot can expire while nobody is answering.
+                        _ws_stream(chat_id, "done", _ws_stream_mid,
+                                   session=_codex_stream_session,
+                                   text=_strip_file_ops_text(accumulated_text[_ws_turn_text_start:].strip()),
+                                   file_changes=file_changes[_ws_turn_file_start:])
+                        _ws_stream_open = False
+                        if current_chunk_text.strip():
+                            edit_message(chat_id, message_id,
+                                         current_chunk_text.strip() + "\n\n⏳ _Waiting for your answer_",
+                                         force=True)
+
+                    elif etype == "user_input.request":
+                        _register_codex_question(chat_id, session, process, event)
+                        _ws_stream(chat_id, "tool", _ws_stream_mid, session=_codex_stream_session,
+                                   tool="question", path="Waiting for your answer")
+
+                    elif etype == "user_input.resolved":
+                        _clear_codex_questions(process, event.get("request_id"))
+
+                    elif etype == "model.rerouted":
+                        _log_codex_reroute(None, event.get("from_model") or "?",
+                                           event.get("to_model") or "?", event.get("reason"))
 
                     # A turn can fail server-side with no assistant message at all — e.g. the
                     # safety classifier returning misalignment_policy_violation. It arrives only
@@ -7420,7 +8066,7 @@ def run_codex_task(chat_id, task, cwd, session=None):
                                                 spacing = " "
                                     accumulated_text += spacing + new_text
                                     current_chunk_text += spacing + new_text
-                                    _ws_stream(chat_id, "append", message_ids[0], session=_codex_stream_session, text=spacing + new_text)
+                                    _ws_stream(chat_id, "append", _ws_stream_mid, session=_codex_stream_session, text=spacing + new_text)
 
                         elif itype == "command_execution":
                             cmd_str = item.get("command", "")
@@ -7430,7 +8076,7 @@ def run_codex_task(chat_id, task, cwd, session=None):
                                     if item_id:
                                         processed_item_ids.add(item_id)
                                 current_tool = "Bash"
-                                _ws_stream(chat_id, "tool", message_ids[0], tool="bash", path=cmd_str[:100].replace('\n', ' '))
+                                _ws_stream(chat_id, "tool", _ws_stream_mid, tool="bash", path=cmd_str[:100].replace('\n', ' '))
                                 now = time.time()
                                 if now - last_update >= update_interval:
                                     display_text = current_chunk_text if current_chunk_text.strip() else "⏳"
@@ -7439,6 +8085,12 @@ def run_codex_task(chat_id, task, cwd, session=None):
                                     last_update = now
                             elif etype == "item.completed":
                                 current_tool = None
+                        elif itype in _CODEX_STATUS_ITEM_TYPES:
+                            current_tool, last_update = _show_codex_item_status(
+                                chat_id, item, etype, ws_mid=_ws_stream_mid,
+                                ws_session=_codex_stream_session, tg_mid=message_id,
+                                chunk_text=current_chunk_text, last_update=last_update,
+                                update_interval=update_interval)
                         elif itype == "file_change" and etype == "item.completed":
                             changes = item.get("changes", [])
                             if isinstance(changes, list):
@@ -7538,8 +8190,9 @@ def run_codex_task(chat_id, task, cwd, session=None):
                     print(f"[Codex] turn failed: {stream_error[:300]}", flush=True)
 
             notice = ""
-            if not cancelled and not accumulated_text.strip() and stream_error:
-                notice = f"⚠️ _Codex returned no response:_ {stream_error[:500]}"
+            if not cancelled and stream_error:
+                failure_label = "Codex turn failed" if accumulated_text.strip() else "Codex returned no response"
+                notice = f"⚠️ _{failure_label}:_ {stream_error[:500]}"
                 if _codex_thread_poisoned(stream_error):
                     # Do NOT discard the thread here. Observed 2026-09-19: two consecutive blocks
                     # on this thread, yet resuming the very same thread minutes later worked. The
@@ -7560,14 +8213,15 @@ def run_codex_task(chat_id, task, cwd, session=None):
 
             # WS stream: send done event with file changes for diff viewer
             # Strip file ops text — app shows file_changes in a structured widget
-            _ws_done_text = _strip_file_ops_text(accumulated_text.strip())
+            _ws_done_text = _strip_file_ops_text(accumulated_text[_ws_turn_text_start:].strip())
             if notice:
                 _ws_done_text = f"{_ws_done_text}\n\n{notice}".strip()
-            _ws_stream(chat_id, "done", message_ids[0] if message_ids else (message_id or 0),
-                       session=_codex_stream_session,
-                       text=_ws_done_text,
-                       cancelled=cancelled,
-                       file_changes=file_changes)
+            if _ws_stream_open:
+                _ws_stream(chat_id, "done", _ws_stream_mid,
+                           session=_codex_stream_session,
+                           text=_ws_done_text,
+                           cancelled=cancelled,
+                           file_changes=file_changes[_ws_turn_file_start:])
             _ws_stream_open = False
 
             # Keep _ws_suppress active — stream done has the full text for the app
@@ -7603,6 +8257,19 @@ def run_codex_task(chat_id, task, cwd, session=None):
             else:
                 send_message(chat_id, error_text[:4000])
         finally:
+            if process is not None:
+                _clear_codex_questions(process)
+                if process.poll() is None:
+                    try:
+                        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                        process.wait()
+                    except ProcessLookupError:
+                        pass
+                if process.stdin:
+                    process.stdin.close()
             # Close the stream on the paths that raised. Without this the app never learns the
             # turn ended, so the message stays "streaming" for the life of the app process and
             # gets re-appended to the bottom of the list on every foreground refresh.
@@ -7610,15 +8277,18 @@ def run_codex_task(chat_id, task, cwd, session=None):
                 try:
                     _ws_stream(chat_id, "done", _ws_stream_mid,
                                session=_ws_stream_label,
-                               text=_strip_file_ops_text(accumulated_text.strip()),
+                               text=_strip_file_ops_text(accumulated_text[_ws_turn_text_start:].strip()),
                                cancelled=True,
-                               file_changes=file_changes)
+                               file_changes=file_changes[_ws_turn_file_start:])
                 except Exception:
                     pass
                 _ws_stream_open = False
             _ws_suppress.active = False
             session_choices.finish(sys.modules[__name__], task, choice_outcome)
-            _finalize_sched_result(accumulated_text)
+            _finalize_sched_result(
+                accumulated_text,
+                task_id=(session or {}).get("_scheduled_task_id"),
+            )
             _ws_session_override.name = None
             mark_session_done(session_id)
             active_processes.pop(session_id, None)
@@ -8132,7 +8802,6 @@ def _codex_stderr_reason(error_output, returncode):
         return f"Codex error — {error_lines[-1][:200]}"
 
     return None
-
 
 
 def drain_user_feedback(chat_key):
@@ -12708,6 +13377,15 @@ def handle_callback_query(callback_query):
     if data.startswith(session_choices.PREFIX):
         session_choices.answer(sys.modules[__name__], callback_query)
         return
+    if data.startswith("cl_"):
+        _handle_claude_question_callback(chat_id, message_id, data)
+        return
+    if data.startswith(session_choices.CANCEL_PREFIX):
+        session_choices.cancel_custom(sys.modules[__name__], chat_id, data)
+        return
+    if data.startswith("cq_"):
+        _handle_codex_question_callback(chat_id, message_id, data)
+        return
     edit_message_reply_markup(chat_id, message_id, None)  # Remove buttons
 
 
@@ -12928,7 +13606,7 @@ def handle_callback_query(callback_query):
         send_message(chat_id, "❌ Session not found.")
         return
 
-    pending = pending_questions.get(chat_key)
+    pending = pending_questions.get(chat_key)  # legacy single-slot entry from before 12-25
 
     if not pending:
         send_message(chat_id, "This question has expired. Please try again.")
@@ -12980,13 +13658,7 @@ def handle_callback_query(callback_query):
                             answer_text = "\n".join(parts)
 
                         # Send to Claude non-blocking with streaming
-                        if session:
-                            s_id = get_session_id(session)
-                            s_lock = get_session_lock(s_id)
-                            with s_lock:
-                                active_processes[s_id] = None
-                                _ws_busy(chat_id, True)
-                            run_claude_in_thread(chat_id, answer_text, session)
+                        _deliver_claude_answer(chat_id, session, answer_text)
                     return
         except (ValueError, IndexError):
             pass
@@ -13403,7 +14075,11 @@ Format as a compact bullet list. This will be used to restore context after rese
                 active_processes.pop(session_id, None)
                 _ws_busy(chat_id, False)
         finally:
-            _finalize_sched_result(response, strip_completion=True)
+            _finalize_sched_result(
+                response,
+                strip_completion=True,
+                task_id=(session or {}).get("_scheduled_task_id"),
+            )
             _ws_session_override.name = None
 
     thread = threading.Thread(target=claude_task, daemon=True)
@@ -13446,6 +14122,10 @@ def handle_message(chat_id, text, session=None):
     # Messages starting with ! interrupt the current step and inject feedback immediately
     if session is None:
         session = get_active_session(chat_id)
+    if _handle_codex_question_text(chat_id, text, session):
+        return
+    if _handle_claude_question_text(chat_id, text, session):
+        return
     if session:
         jdi_key = f"{chat_id}:{get_session_id(session)}"
         jdi_state = justdoit_active.get(jdi_key, {})
@@ -13508,9 +14188,11 @@ def handle_message(chat_id, text, session=None):
                     f"_Prefix with `!` to interrupt and apply immediately._")
             return
 
-    # Check if awaiting text response for "Other" option
+    # Legacy (pre-token) Claude question awaiting an "Other" answer. Only the session that asked
+    # may answer it; this used to take the next message typed in ANY session.
     pending = pending_questions.get(chat_key)
-    if pending and pending.get("awaiting_text"):
+    if (pending and pending.get("awaiting_text") and session
+            and get_session_id(pending.get("session") or {}) == get_session_id(session)):
         pending["awaiting_text"] = False
         session = pending.get("session") or get_active_session(chat_id)
         current_idx = pending.get("current_idx", 0)
@@ -13537,13 +14219,7 @@ def handle_message(chat_id, text, session=None):
                     parts.append(f"{q_header}: {answers[i]}")
                 answer_text = "\n".join(parts)
 
-            if session:
-                session_id = get_session_id(session)
-                lock = get_session_lock(session_id)
-                with lock:
-                    active_processes[session_id] = None
-                    _ws_busy(chat_id, True, session.get("name") if session else None)
-                run_claude_in_thread(chat_id, answer_text, session)
+            _deliver_claude_answer(chat_id, session, answer_text)
         return
 
     if session_choices.take_text(sys.modules[__name__], chat_id, session, text):
@@ -13631,6 +14307,36 @@ def _dispatch_session_input(chat_id, text, session):
         run_claude_in_thread(chat_id, text, session)
 
 
+def _restore_live_codex_streams():
+    """Adopt stream text held by workers that were already running before a hot reload.
+
+    Old worker code keeps its accumulator on its thread's stack. Read that state
+    once during reload so repairing reconnect catch-up does not require killing a
+    user's active CLI. New workers keep the normal start/done lifecycle per turn.
+    """
+    if not _api_module:
+        return
+    for frame in sys._current_frames().values():
+        try:
+            while frame:
+                if (frame.f_code.co_name == "codex_thread"
+                        and frame.f_code.co_filename == __file__):
+                    state = frame.f_locals
+                    proc = state.get("process")
+                    sid = state.get("session_id")
+                    if (state.get("_ws_stream_open") and proc is not None
+                            and active_processes.get(sid) is proc and proc.poll() is None):
+                        text = state.get("accumulated_text", "")
+                        text = text[state.get("_ws_turn_text_start", 0):]
+                        _api_module.restore_active_stream(
+                            state["chat_id"], state["_ws_stream_mid"],
+                            state.get("_ws_stream_label", ""), text, proc.pid)
+                    break
+                frame = frame.f_back
+        finally:
+            del frame
+
+
 def _reinit_api_refs():
     """Re-bind api.py function references after hot reload."""
     global _api_module
@@ -13639,6 +14345,7 @@ def _reinit_api_refs():
             handle_command=handle_command,
             handle_message=handle_message,
             handle_callback_query=handle_callback_query,
+            list_question_forms=list_question_forms, submit_question_form=submit_question_form,
             is_allowed=is_allowed,
             get_active_session=get_active_session,
             get_session_id=get_session_id,
@@ -13698,6 +14405,7 @@ def _reinit_api_refs():
             if _tl_key not in loader_mod._STATE_KEYS:
                 loader_mod._STATE_KEYS.append(_tl_key)
                 print(f"[Hot-reload] Patched loader _STATE_KEYS += {_tl_key}", flush=True)
+    _restore_live_codex_streams()
     _start_scheduler()  # Restart scheduler with new generation
 
 
@@ -13801,6 +14509,7 @@ def startup():
             handle_command=handle_command,
             handle_message=handle_message,
             handle_callback_query=handle_callback_query,
+            list_question_forms=list_question_forms, submit_question_form=submit_question_form,
             is_allowed=is_allowed,
             get_active_session=get_active_session,
             get_session_id=get_session_id,
@@ -13860,7 +14569,6 @@ def startup():
 
     # Start scheduled task checker
     _start_scheduler()
-
 
 
 # Legacy entry point — use loader.py for hot-reload support

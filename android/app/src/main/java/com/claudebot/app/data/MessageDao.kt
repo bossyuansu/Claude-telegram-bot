@@ -7,6 +7,13 @@ import androidx.room.Transaction
 
 @Dao
 abstract class MessageDao {
+    /** Recent bot messages whose buttons are still unanswered, oldest first (feeds the question bar). */
+    @Query("SELECT * FROM messages WHERE isFromBot = 1 AND messageId > 0 AND buttons != '' AND timestamp >= :since ORDER BY timestamp ASC")
+    abstract suspend fun getWithButtonsSince(since: Long): List<MessageEntity>
+
+    @Query("UPDATE messages SET buttons = '' WHERE messageId = :messageId AND messageId > 0")
+    abstract suspend fun clearButtons(messageId: Int)
+
     /** Load a page of messages, newest first. offset=0 gets the most recent [limit] messages. */
     @Query("SELECT * FROM messages ORDER BY timestamp DESC, id DESC LIMIT :limit OFFSET :offset")
     abstract suspend fun getPage(limit: Int, offset: Int): List<MessageEntity>

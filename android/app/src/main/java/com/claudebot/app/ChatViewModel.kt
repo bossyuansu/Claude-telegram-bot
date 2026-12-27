@@ -15,11 +15,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.claudebot.app.data.*
+import com.claudebot.app.ui.AwaitingAnswer
+import com.claudebot.app.ui.PendingAction
+import com.claudebot.app.ui.PendingActions
+import com.claudebot.app.ui.QuestionForm
+import com.claudebot.app.ui.QuestionNotice
 import com.claudebot.app.network.ConnectionState
 import com.claudebot.app.network.WebSocketManager
 import com.claudebot.app.network.WsMessage
 import com.claudebot.app.network.createdOrNow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -112,9 +118,131 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** True while a session-changing command (/switch, /new, /resume, /end, /delete) is in-flight. */
     val isSwitchingSession = mutableStateOf(false)
 
-    /** Pending action bar — shown when a message with buttons arrives (plan approval, questions). */
-    data class PendingAction(val text: String, val buttons: List<List<InlineButton>>, val messageId: Int)
-    val pendingAction = mutableStateOf<PendingAction?>(null)
+    /**
+     * Questions and approvals still waiting for an answer, oldest first, across all sessions. The
+     * sticky bar pages through the ones for the session being viewed and counts the rest. It used
+     * to be a single slot; see [PendingActions] for what that broke.
+     */
+    val pendingActions = mutableStateListOf<PendingAction>()
+
+    /** Sessions whose next typed message the bot will take as an answer, keyed by session name. */
+    val awaitingAnswers = mutableStateMapOf<String, AwaitingAnswer>()
+
+    /** Hide an entry whose bot-side window ran out; a newer entry for the session is kept. */
+    fun expireAwaitingAnswer(session: String, expiresAt: Long) {
+        if (awaitingAnswers[session]?.expiresAt == expiresAt) awaitingAnswers.remove(session)
+    }
+
+    /** The strip's cancel: tell the bot to stop waiting for typed text in this session. */
+    fun cancelAwaitingAnswer(session: String) {
+        val entry = awaitingAnswers.remove(session) ?: return
+        if (entry.cancelData.isNotEmpty()) postCallback(entry.messageId, entry.cancelData)
+    }
+
+    private fun setPendingActions(next: List<PendingAction>) {
+        if (next == pendingActions.toList()) return
+        pendingActions.clear()
+        pendingActions.addAll(next)
+    }
+
+    private fun unqueuePendingAction(messageId: Int) =
+        setPendingActions(PendingActions.remove(pendingActions, messageId))
+
+    /** Pick up questions SyncWorker stored while we were in the background; drop answered ones. */
+    private suspend fun syncPendingActionsFromDb() {
+        val since = System.currentTimeMillis() - PENDING_ACTION_MAX_AGE_MS
+        val stored = withContext(Dispatchers.IO) { dao.getWithButtonsSince(since) }
+            .map { it.toChatMessage() }
+            .map { PendingAction(it.text, it.buttons, it.messageId, it.session, it.timestamp) }
+        setPendingActions(PendingActions.syncWithStored(
+            pendingActions, stored, pendingIncomingMessageIds.toSet(), settings.dismissedActionIds))
+        if (isInForeground) getApplication<Application>().getSystemService(NotificationManager::class.java)
+            .cancel(QuestionNotice.TAG, QuestionNotice.ID)
+        fetchQuestionForms()
+    }
+
+    /** Open multi-part questions by message id, and what has been filled in so far by form id. */
+    val questionForms = mutableStateMapOf<Int, QuestionForm>()
+    val formDrafts = mutableStateMapOf<String, List<String>>()
+    val submittingForms = mutableStateMapOf<String, Boolean>()
+    val formErrors = mutableStateMapOf<String, String>()
+
+    /**
+     * Pulled rather than pushed: a form must also be there after a restart or a spell in the
+     * background. If this fails, the bar simply keeps the one-part-at-a-time buttons.
+     */
+    private fun fetchQuestionForms() {
+        if (!settings.isConfigured) return
+        viewModelScope.launch {
+            val forms = withContext(Dispatchers.IO) {
+                try {
+                    val req = Request.Builder().url("http://${settings.host}:${settings.port}/api/question-forms/0")
+                    if (settings.token.isNotBlank()) req.header("Authorization", "Bearer ${settings.token}")
+                    httpClient.newCall(req.build()).execute().use { res ->
+                        if (!res.isSuccessful) null else parseQuestionForms(res.body?.string().orEmpty())
+                    }
+                } catch (_: Exception) { null }
+            } ?: return@launch
+            questionForms.clear()
+            forms.forEach { questionForms[it.messageId] = it }
+            val open = forms.map { it.id }.toSet()
+            formDrafts.keys.filter { it !in open }.forEach { formDrafts.remove(it); formErrors.remove(it) }
+        }
+    }
+
+    private fun parseQuestionForms(body: String): List<QuestionForm> {
+        val forms = JSONObject(body).getJSONArray("forms")
+        return (0 until forms.length()).map { i ->
+            val form = forms.getJSONObject(i)
+            val parts = form.getJSONArray("parts")
+            QuestionForm(form.getString("id"), form.getInt("message_id"), form.optString("session"),
+                (0 until parts.length()).map { j ->
+                    val part = parts.getJSONObject(j)
+                    val options = part.getJSONArray("options")
+                    QuestionForm.Part(part.optString("header"), part.optString("question"),
+                        (0 until options.length()).map { k ->
+                            val o = options.getJSONObject(k)
+                            QuestionForm.Option(o.optString("label"), o.optString("description"))
+                        }, part.optString("answer"))
+                })
+        }
+    }
+
+    fun formAnswers(form: QuestionForm): List<String> = formDrafts[form.id] ?: form.parts.map { it.answer }
+
+    fun setFormAnswer(form: QuestionForm, part: Int, answer: String) {
+        formDrafts[form.id] = formAnswers(form).toMutableList().also { it[part] = answer }
+    }
+
+    fun submitForm(form: QuestionForm) {
+        if (submittingForms[form.id] == true) return
+        val answers = formAnswers(form)
+        submittingForms[form.id] = true
+        formErrors.remove(form.id)
+        viewModelScope.launch {
+            val code = withContext(Dispatchers.IO) {
+                try {
+                    val json = JSONObject().put("id", form.id).put("answers", org.json.JSONArray(answers)).toString()
+                    val req = Request.Builder().url("http://${settings.host}:${settings.port}/api/question-forms")
+                        .post(json.toRequestBody("application/json".toMediaType()))
+                    if (settings.token.isNotBlank()) req.header("Authorization", "Bearer ${settings.token}")
+                    httpClient.newCall(req.build()).execute().use { it.code }
+                } catch (_: Exception) { 0 }
+            }
+            submittingForms.remove(form.id)
+            when (code) {
+                200, 410 -> {  // sent, or no longer open: either way nothing is left to answer
+                    questionForms.remove(form.messageId)
+                    formDrafts.remove(form.id)
+                    unqueuePendingAction(form.messageId)
+                    withContext(Dispatchers.IO) { dao.clearButtons(form.messageId) }
+                    if (code == 410) android.widget.Toast.makeText(getApplication<Application>(),
+                        "Not sent: this question expired or was already answered", android.widget.Toast.LENGTH_LONG).show()
+                }
+                else -> formErrors[form.id] = "Couldn't confirm it was sent. Your answers are kept; try again."
+            }
+        }
+    }
 
     // Session list (from /api/sessions)
     data class SessionInfo(val name: String, val busy: Boolean, val isActive: Boolean, val lastCli: String, val queueCount: Int = 0, val sessionId: String = "")
@@ -359,6 +487,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     finalizedMessageIds.addAll(dao.getFinalizedMessageIds("———"))
                 }
                 loadInitialMessages()
+                syncPendingActionsFromDb()
                 fetchLocalSessions()
                 android.util.Log.d("WS", "init: loaded ${messages.size} messages, configured=${settings.isConfigured}")
                 // Scroll to bottom after loading history
@@ -607,6 +736,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             allLoaded.value = entities.size < PAGE_SIZE
             isLoadingMore.value = false
             if (messages.isNotEmpty()) scrollTrigger.value++
+            // Questions that arrived while we were in the background exist only in the DB.
+            syncPendingActionsFromDb()
         }
     }
 
@@ -747,16 +878,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Dismiss the pending action bar without selecting any option. */
-    fun dismissPendingAction() {
-        pendingAction.value = null
+    /** Hide one question from the bar without answering it. Its buttons stay on the message. */
+    fun dismissPendingAction(messageId: Int) {
+        settings.dismissAction(messageId)
+        unqueuePendingAction(messageId)
     }
 
     fun pressButton(messageId: Int, button: InlineButton) {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.post {
-            // Clear pending action bar if this was the active one
-            pendingAction.value?.let { if (it.messageId == messageId) pendingAction.value = null }
+            unqueuePendingAction(messageId)
             val idx = idToIndex[messageId]
             if (idx != null && idx < messages.size && messages[idx].messageId == messageId) {
                 val cleared = messages[idx].copy(buttons = emptyList())
@@ -765,12 +896,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch(Dispatchers.IO) {
                     dao.upsertByMessageId(cleared.toEntity())
                 }
+            } else {
+                // Answered from the bar while its message is not loaded (another session, or
+                // older than the loaded page): clear the stored buttons so a DB sync can't requeue it.
+                viewModelScope.launch(Dispatchers.IO) { dao.clearButtons(messageId) }
             }
         }
+        postCallback(messageId, button.callbackData)
+    }
+
+    private fun postCallback(messageId: Int, callbackData: String) {
         sendExecutor.submit {
             try {
                 val json = JSONObject()
-                    .put("data", button.callbackData)
+                    .put("data", callbackData)
                     .put("message_id", messageId)
                     .put("chat_id", 0)
                     .toString()
@@ -1373,6 +1512,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         val hasButtons = eventType == NOTIFY_EVENT_ACTIONABLE && buttons.flatten().isNotEmpty()
+        if (hasButtons && postQuestionSummary(app, pendingActions.map { it.session }, tapPending)) return
         // Show full text for actionable messages (plan approval etc), truncate otherwise
         val preview = if (hasButtons) text else if (text.length > 120) text.take(120) + "..." else text
         val title = if (hasButtons) "Action Required" else session.ifEmpty { "Claude Bot" }
@@ -1453,8 +1593,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         pendingIncomingMessageIds.add(mid)
                     }
                     val actionable = msg.buttons.flatten().isNotEmpty()
+                    if (actionable && mid > 0) {
+                        // Queue it even when another session is in view; the bar counts those.
+                        setPendingActions(PendingActions.add(pendingActions,
+                            PendingAction(msg.text, msg.buttons, mid, msg.session, chatMsg.timestamp)))
+                        fetchQuestionForms()
+                    }
                     if (actionable && showInUi) {
-                        pendingAction.value = PendingAction(msg.text, msg.buttons, mid)
                         notifyIfBackgrounded(
                             text = msg.text,
                             session = msg.session,
@@ -1604,6 +1749,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                         else -> fetchGoals()
+                    }
+                }
+                "awaiting_answer" -> {
+                    if (msg.active && msg.session.isNotEmpty()) {
+                        awaitingAnswers[msg.session] = AwaitingAnswer(
+                            msg.session, msg.question, msg.cancelData, msg.cancelLabel,
+                            msg.messageId ?: 0, msg.expiresAt)
+                    } else {
+                        awaitingAnswers.remove(msg.session)
+                    }
+                }
+                "reply_markup" -> {
+                    val mid = msg.messageId ?: return@post
+                    if (msg.buttons.isEmpty()) {
+                        unqueuePendingAction(mid)
+                        findMessageIndex(mid)?.let { idx ->
+                            messages[idx] = messages[idx].copy(buttons = emptyList())
+                        }
+                        viewModelScope.launch {
+                            // A fast answer/resolution can arrive before the question's insert.
+                            while (mid in pendingIncomingMessageIds) delay(20)
+                            withContext(Dispatchers.IO) { dao.clearButtons(mid) }
+                        }
                     }
                 }
                 "edit" -> {
@@ -2032,6 +2200,9 @@ fun ChatMessage.buttonsToJson(): String {
     }
     return arr.toString()
 }
+
+/** Unanswered questions older than this are not restored to the bar from the DB. */
+internal const val PENDING_ACTION_MAX_AGE_MS = 3L * 24 * 60 * 60 * 1000
 
 private fun MessageEntity.toChatMessage(): ChatMessage {
     val btns = if (buttons.isNotEmpty()) {
